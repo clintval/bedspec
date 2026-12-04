@@ -532,28 +532,37 @@ from bedspec import Bed2, Bed3
 
 bait = Bed3("chr1", start=1_000, end=2_000)
 
-assert bait.region() == "chr1:1001-2000"
-assert Bed2("chr1", start=1_000).region() == "chr1:1001-1001"
+assert bait.to_region() == "chr1:1001-2000"
+assert Bed2("chr1", start=1_000).to_region() == "chr1:1001-1001"
 ```
 
 Parse one back, with or without thousands separators:
 
 ```python
-assert Bed3.from_region(region="chr1:1,001-2,000") == bait
-```
-
-A zero-length record ends one base before it starts, and parses back the same:
-
-```python
-insertion = Bed3("chr1", start=1_000, end=1_000)
-
-assert insertion.region() == "chr1:1001-1000"
-assert Bed3.from_region(region=insertion.region()) == insertion
+assert Bed3.from_region("chr1:1,001-2,000") == bait
 ```
 
 A point writes both ends, since samtools reads `chr1:1001` as the rest of the reference.
+It parses back as a one-base `Bed3`, since there is no `Bed2.from_region()`.
+
+Give any other fields of a custom record as keywords:
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Bed3Plus1(Bed3):
+    my_custom_field: float | None
+
+record = Bed3Plus1.from_region("chr1:1001-2000", my_custom_field=0.1)
+
+assert record == Bed3Plus1("chr1", start=1_000, end=2_000, my_custom_field=0.1)
+```
+
+A zero-length record raises `ValueError`, since tabix and pysam read `chr1:1-0` as the whole of `chr1` and reject `chr1:1001-1000`, and a region whose end is before its start raises when parsed.
+The reference name is everything before the last colon, or a brace-quoted name, so `{chr1:1}:1-2` is on `chr1:1`, as htslib reads it.
 A region holds no strand, and a `Bed12` region spans its introns.
-A `BedPE` has a region for each end, as `pair.bed1.region()` and `pair.bed2.region()`.
+A `BedPE` has a region for each end, as `pair.bed1.to_region()` and `pair.bed2.to_region()`.
 
 ### Custom BED Types
 

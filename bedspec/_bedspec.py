@@ -36,10 +36,35 @@ COMMENT_PREFIXES: set[str] = {"#", "browser", "track"}
 MISSING_FIELD: str = "."
 """The string used to indicate a missing field in a BED record."""
 
+_UNPRINTABLE: str = r"\s\x00-\x1f\x7f-\x9f"
+"""The whitespace and control characters a reference name in a region string must not hold."""
+
+_REFNAME: re.Pattern[str] = re.compile(rf"[^{_UNPRINTABLE}{{][^{_UNPRINTABLE}]*")
+"""A reference name that can be written unquoted in a region string."""
+
+_POSITION: str = r"[0-9]{1,3}(?:,[0-9]{3}){1,5}|[0-9]{1,18}"
+"""A 1-based position of up to 18 digits, plain or with commas as thousands separators."""
+
 _REGION: re.Pattern[str] = re.compile(
-    r"(?P<refname>.+):(?P<start>[0-9][0-9,]*)-(?P<end>[0-9][0-9,]*)"
+    rf"(?:\{{(?P<quoted>[^{_UNPRINTABLE}}}]+)\}}|(?P<refname>{_REFNAME.pattern}))"
+    + rf":(?P<start>{_POSITION})-(?P<end>{_POSITION})"
 )
-"""A 1-based closed region string, split at its last colon, with optional thousands separators."""
+"""A 1-based closed region string, split at its last colon unless its reference name is braced."""
+
+
+def _region(refname: str, start: int, end: int) -> str:
+    """Format a 0-based half-open span as a 1-based closed region string."""
+    if _REFNAME.fullmatch(refname) is None:
+        raise ValueError(
+            f"Cannot format reference name {refname!r} as a region. It must not start with '{{'"
+            + " or hold whitespace or control characters!"
+        )
+    if end <= start:
+        raise ValueError(
+            "Cannot format a zero-length record as a region, since a 1-based closed region holds"
+            + f" at least one base. Found refname '{refname}' with start and end {start}!"
+        )
+    return f"{refname}:{start + 1}-{end}"
 
 
 def _check_span(refname: str, start: int, end: int, suffix: str = "") -> None:
@@ -191,12 +216,16 @@ class PointBed(BedLike, ABC):
         return 1
 
     @final
-    def region(self) -> str:
+    def to_region(self) -> str:
         """Return this point as a 1-based closed region string, like `chr1:1001-1001`.
 
         Both ends are written, since samtools reads `chr1:1001` as the rest of the reference.
+
+        Raises:
+            ValueError: If the reference name starts with `{` or holds whitespace or control
+                characters.
         """
-        return f"{self.refname}:{self.start + 1}-{self.start + 1}"
+        return _region(self.refname, self.start, self.start + 1)
 
     @override
     def spans(self) -> Iterator[ReferenceSpan]:
@@ -229,13 +258,17 @@ class SimpleBed(BedLike, ReferenceSpan, ABC):
         return self.end - self.start
 
     @final
-    def region(self) -> str:
+    def to_region(self) -> str:
         """Return this record as a 1-based closed region string, like `chr1:1001-2000`.
 
-        A zero-length record ends one before it starts, like `chr1:1001-1000`, and strand is not
-        written.
+        Strand is not written.
+
+        Raises:
+            ValueError: If the record is zero-length, which htslib would read as the whole
+                reference or reject, or if the reference name starts with `{` or holds whitespace
+                or control characters.
         """
-        return f"{self.refname}:{self.start + 1}-{self.end}"
+        return _region(self.refname, self.start, self.end)
 
     @override
     def spans(self) -> Iterator[ReferenceSpan]:
@@ -328,15 +361,18 @@ class Bed3(SimpleBed):
     end: int = field(kw_only=True)
 
     @classmethod
-    def from_region(cls, *, region: str) -> Self:
+    def from_region(cls, region: str, /, **fields: Any) -> Self:
         """Build a record from a 1-based closed region string, like `chr1:1,001-2,000`.
 
-        The reference name is everything before the last colon, both ends are required, and
-        thousands separators are allowed. An end one before the start is a zero-length record.
+        The reference name is everything before the last colon, or a brace-quoted name, like
+        `{chr1:1}` in `{chr1:1}:1-2`, as htslib reads it, and must not hold whitespace or control
+        characters. Both ends are required, each up to 18 ASCII digits, written plain or with
+        commas as thousands separators. Any other fields of the record are given as keywords, which
+        may include one called `region`.
 
         Raises:
             ValueError: If the string is not `refname:start-end`, the start is less than 1, or the
-                end is more than one before the start.
+                end is before the start.
         """
         match = _REGION.fullmatch(region)
         if match is None:
@@ -345,11 +381,9 @@ class Bed3(SimpleBed):
         end = int(match["end"].replace(",", ""))
         if start < 1:
             raise ValueError(f"Invalid region '{region}'. The 1-based start must be at least 1!")
-        if end < start - 1:
-            raise ValueError(
-                f"Invalid region '{region}'. The end must not be more than one before the start!"
-            )
-        return cls(match["refname"], start=start - 1, end=end)
+        if end < start:
+            raise ValueError(f"Invalid region '{region}'. The end must not be before the start!")
+        return cls(match["quoted"] or match["refname"], start=start - 1, end=end, **fields)
 
 
 @dataclass(slots=True, frozen=True)
