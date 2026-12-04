@@ -1103,6 +1103,16 @@ class Territory(Iterable[Bed3]):
         return combined
 
     @override
+    def __getstate__(self) -> tuple[None, dict[str, Any]]:
+        """Return the bases of this territory to pickle, without the sums cached by queries."""
+        return None, {"_bounds": self._bounds}
+
+    def __setstate__(self, state: tuple[None, dict[str, Any]]) -> None:
+        """Restore the bases of a pickled territory, with no sums cached by queries."""
+        self._bounds = state[1]["_bounds"]
+        self._lengths_before = {}
+
+    @override
     def __eq__(self, other: object) -> bool:
         """Return whether two territories hold the same bases."""
         if not isinstance(other, Territory):

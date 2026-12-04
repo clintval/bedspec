@@ -1,4 +1,7 @@
+import pickle
 from collections.abc import Iterator
+from copy import copy
+from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import replace
 from itertools import pairwise
@@ -446,6 +449,18 @@ def test_covered_bases_returns_python_numbers_for_numpy_coordinates() -> None:
         assert territory.covered_bases(feature) == bases
         assert type(territory.covered_bases(feature)) is int
         assert type(territory.covered_fraction(feature)) is float
+
+
+def test_a_queried_territory_pickles_and_copies_the_same() -> None:
+    """Test that a territory pickles and copies to an equal territory after it has been queried."""
+    territory = chr1((10, 20), (30, 40)) | Territory([Bed3("chr2", start=0, end=5)])
+    target = Bed3("chr1", start=15, end=35)
+    assert territory.covered_bases(target) == 10
+    for restored in (pickle.loads(pickle.dumps(territory)), copy(territory), deepcopy(territory)):
+        assert restored == territory
+        assert hash(restored) == hash(territory)
+        assert restored.covered_bases(target) == 10
+        assert restored.covered_bases(Bed3("chr2", start=0, end=10)) == 5
 
 
 def test_covered_bases_of_combined_territories() -> None:
