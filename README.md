@@ -530,7 +530,7 @@ A `ReferenceLengths` holds the length of each reference sequence, in order:
 ```python
 from bedspec import ReferenceLengths
 
-lengths = ReferenceLengths(lengths={"chr2": 100, "chr1": 200})
+lengths = ReferenceLengths({"chr2": 100, "chr1": 200})
 
 assert lengths["chr2"] == 100
 assert list(lengths) == ["chr2", "chr1"]
@@ -552,11 +552,15 @@ from dataclasses import replace
 target = Bed4("chr2", start=80, end=95, name="T1")
 padded = replace(target, start=max(target.start - 10, 0), end=target.end + 10)
 
-assert lengths.clamp(feature=padded) == Bed4("chr2", start=70, end=100, name="T1")
+assert lengths.clamp(padded) == Bed4("chr2", start=70, end=100, name="T1")
 ```
 
-A record wholly past the end of its reference, or on another reference, raises.
-The `territory()` method holds every base, to check bounds or find bases off a panel:
+A record on another reference raises, as does one wholly past the end of its reference: starting at or past the end with a nonzero length.
+A thick part past the end is clamped too, but a `Bed12` whose blocks run past the end, or a `NarrowPeak` whose peak does, raises, since its last block or peak would fall outside the clamped record.
+
+Lengths equal other `ReferenceLengths` of the same references in the same order, never a `dict`, which compares without regard to order.
+
+The `territory()` method holds every base, to check bounds or find the bases outside a set of targets:
 
 ```python
 genome = lengths.territory()
@@ -565,6 +569,8 @@ assert Bed3("chr2", start=90, end=100) in genome
 assert Bed3("chr2", start=90, end=101) not in genome
 assert (genome - Territory([target])).length == 285
 ```
+
+A zero-length reference holds no bases, so no record on it is in the territory, not even a zero-length one.
 
 ### Custom BED Types
 

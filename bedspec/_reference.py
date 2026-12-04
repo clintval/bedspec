@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 from typing import TypeVar
 from typing import cast
 from typing import final
@@ -33,19 +34,21 @@ class ReferenceLengths(Mapping[str, int]):
 
     It is an immutable mapping, so `lengths["chr1"]` is the length of chr1 and iterating yields the
     names of the references in order. Two are equal when they hold the same references, in the
-    same order, of the same lengths.
+    same order, of the same lengths; they are never equal to another kind of mapping, such as a
+    `dict`, since a `dict` compares without regard to order.
 
     Args:
         lengths: the length of each reference by its name, or pairs of a name and a length, in
             order.
 
     Raises:
+        TypeError: If a length is not an `int`, or is a `bool`.
         ValueError: If a reference is given twice, has no name, or has a negative length.
     """
 
     __slots__ = ("_lengths",)
 
-    def __init__(self, *, lengths: Mapping[str, int] | Iterable[tuple[str, int]]) -> None:
+    def __init__(self, lengths: Mapping[str, int] | Iterable[tuple[str, int]], /) -> None:
         pairs: Iterable[tuple[str, int]] = (
             cast("Mapping[str, int]", lengths).items() if isinstance(lengths, Mapping) else lengths
         )
@@ -53,6 +56,11 @@ class ReferenceLengths(Mapping[str, int]):
         for name, length in pairs:
             if not name:
                 raise ValueError("A reference must have a name!")
+            if not isinstance(length, int) or isinstance(length, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise TypeError(
+                    f"The length of {name!r} must be an int, not {type(length).__name__}:"
+                    + f" {length!r}"
+                )
             if length < 0:
                 raise ValueError(f"The reference {name!r} has a negative length: {length}!")
             if name in held:
@@ -77,10 +85,10 @@ class ReferenceLengths(Mapping[str, int]):
 
     @override
     def __eq__(self, other: object) -> bool:
-        """Return whether a mapping holds the same references, in the same order and lengths."""
-        if not isinstance(other, Mapping):
+        """Return whether other lengths hold the same references, in the same order and lengths."""
+        if not isinstance(other, ReferenceLengths):
             return NotImplemented
-        return list(self._lengths.items()) == list(other.items())  # pyright: ignore[reportUnknownArgumentType]
+        return list(self._lengths.items()) == list(other._lengths.items())
 
     @override
     def __hash__(self) -> int:
@@ -90,66 +98,89 @@ class ReferenceLengths(Mapping[str, int]):
     @override
     def __repr__(self) -> str:
         """Return a representation of these lengths that builds them again."""
-        return f"{type(self).__name__}(lengths={self._lengths!r})"
+        return f"{type(self).__name__}({self._lengths!r})"
 
-    def clamp(self, *, feature: _SimpleBedType) -> _SimpleBedType:
+    def clamp(self, feature: _SimpleBedType, /) -> _SimpleBedType:
         """Return a BED record ending no later than the end of its reference.
 
-        A record within its reference is returned as it is, and any other is copied with its end
+        A record within its reference, including a zero-length record at its end, is returned as it
+        is. A record that starts within its reference and runs past its end is copied with its end
         moved to the end of its reference by `dataclasses.replace`, so it keeps its type and is
-        checked like any other record.
+        checked like any other record. A thick part, as of a `Bed9` or `Bed12`, is clamped too.
 
         Raises:
-            ValueError: If the reference is not one of these, or the record starts past its end.
+            ValueError: If the reference is not one of these; if the record lies wholly past the
+                end of its reference, starting at or past the end with a nonzero length; or if the
+                clamped copy is not a valid record, as for a `Bed12` with blocks past the end,
+                whose last block must end where the record does, or a `NarrowPeak` whose peak is
+                past the end.
         """
         try:
             length = self._lengths[feature.refname]
         except KeyError:
             raise ValueError(f"The reference {feature.refname!r} is not one of these!") from None
-        if feature.start > length:
-            raise ValueError(
-                f"The record starts past the end of {feature.refname!r} at {length}: {feature!r}"
-            )
         if feature.end <= length:
             return feature
-        return dataclasses.replace(feature, end=length)
+        if feature.start >= length:
+            raise ValueError(
+                f"The record lies wholly past the end of {feature.refname!r} at {length}:"
+                + f" {feature!r}"
+            )
+        changes: dict[str, Any] = {"end": length}
+        thick_start: object = getattr(feature, "thick_start", None)
+        thick_end: object = getattr(feature, "thick_end", None)
+        if isinstance(thick_start, int) and isinstance(thick_end, int) and thick_end > length:
+            changes["thick_start"] = min(thick_start, length)
+            changes["thick_end"] = length
+        try:
+            return dataclasses.replace(feature, **changes)
+        except ValueError as error:
+            raise ValueError(
+                f"Clamping {feature!r} to the end of {feature.refname!r} at {length} makes an"
+                + f" invalid record: {error}"
+            ) from error
 
     def territory(self) -> Territory:
-        """Return the bases of every reference, from its start to its end."""
+        """Return the bases of every reference, from its start to its end.
+
+        A zero-length reference holds no bases, so no record on it is in the territory, not even a
+        zero-length one, though a zero-length record at the end of a longer reference is.
+        """
         return Territory(Bed3(name, start=0, end=length) for name, length in self._lengths.items())
 
     @classmethod
-    def from_path(cls, *, path: Path | str) -> Self:
+    def from_path(cls, path: Path | str, /) -> Self:
         """Read the references from a FASTA index, a sequence dictionary, or a SAM or BAM header.
 
         A FASTA file is read from the index beside it, its path plus `.fai`, or else from the
         sequence dictionary beside it, its path with `.dict` in place of its suffixes.
 
         Raises:
-            ValueError: If the file is of another kind, a FASTA file has neither beside it, a
-                reference has no length, or a BAM file is not one.
+            ValueError: If the file is of another kind, a FASTA file has neither beside it, a BAM
+                file is not one, or a line of an index or header is malformed: it has no name or
+                no length, or its length is not an integer.
         """
         path = Path(path)
         suffixes = [suffix.lower() for suffix in path.suffixes]
         last = suffixes[-1] if suffixes else ""
         if last == ".fai":
-            return cls(lengths=_index_lengths(path))
+            return cls(_index_lengths(path))
         if last in {".dict", ".sam"}:
-            return cls(lengths=_header_lengths(path))
+            return cls(_header_lengths(path))
         if last == ".bam":
-            return cls(lengths=_bam_lengths(path))
+            return cls(_bam_lengths(path))
         compressed = last in _COMPRESSED_SUFFIXES
         content = suffixes[:-1] if compressed else suffixes
         if content and content[-1] in _FASTA_SUFFIXES:
             index = path.with_name(f"{path.name}.fai")
             if index.exists():
-                return cls(lengths=_index_lengths(index))
+                return cls(_index_lengths(index))
             stem = path.name
             for _ in range(2 if compressed else 1):
                 stem = stem.removesuffix(Path(stem).suffix)
             dictionary = path.with_name(f"{stem}.dict")
             if dictionary.exists():
-                return cls(lengths=_header_lengths(dictionary))
+                return cls(_header_lengths(dictionary))
             raise ValueError(
                 f"Found neither {index.name} nor {dictionary.name} beside {path}: index it with"
                 + " samtools faidx first!"
@@ -161,29 +192,54 @@ class ReferenceLengths(Mapping[str, int]):
 
 
 def _index_lengths(path: Path) -> Iterator[tuple[str, int]]:
-    """Yield the name and length of each reference of a FASTA index, in order."""
+    """Yield the name and length of each reference of a FASTA index, in order.
+
+    Raises:
+        ValueError: If a line has no name or no tab-separated length, or its length is not an
+            integer.
+    """
     with path.open() as handle:
-        for line in handle:
+        for number, line in enumerate(handle, start=1):
             if line.strip():
-                name, length, *_ = line.split("\t", 2)
-                yield name, int(length)
+                fields = line.rstrip("\n").split("\t", 2)
+                if len(fields) < 2:
+                    raise ValueError(
+                        f"Line {number} of {path} has no tab-separated length: {line.rstrip()!r}"
+                    )
+                yield _reference(fields[0], fields[1], path, number, line)
 
 
 def _header_lengths(path: Path) -> Iterator[tuple[str, int]]:
     """Yield the name and length of each reference of a SAM header or sequence dictionary.
 
     Raises:
-        ValueError: If a reference has no name or no length.
+        ValueError: If a reference has no name or no length, or its length is not an integer.
     """
     with path.open() as handle:
-        for line in handle:
+        for number, line in enumerate(handle, start=1):
             if not line.startswith("@"):
                 return
-            if line.startswith("@SQ"):
+            if line.startswith("@SQ\t"):
                 tags = {field[:2]: field[3:] for field in line.rstrip("\n").split("\t")[1:]}
                 if "SN" not in tags or "LN" not in tags:
-                    raise ValueError(f"A reference of {path} has no SN or LN: {line.rstrip()!r}")
-                yield tags["SN"], int(tags["LN"])
+                    raise ValueError(f"Line {number} of {path} has no SN or LN: {line.rstrip()!r}")
+                yield _reference(tags["SN"], tags["LN"], path, number, line)
+
+
+def _reference(name: str, length: str, path: Path, number: int, line: str) -> tuple[str, int]:
+    """Parse the name and length of a reference on a line of a text file.
+
+    Raises:
+        ValueError: If the name is empty or the length is not an integer.
+    """
+    if not name:
+        raise ValueError(f"Line {number} of {path} has a reference with no name: {line.rstrip()!r}")
+    try:
+        return name, int(length)
+    except ValueError:
+        raise ValueError(
+            f"Line {number} of {path} has a length that is not an integer: {line.rstrip()!r}"
+        ) from None
 
 
 def _bam_lengths(path: Path) -> list[tuple[str, int]]:

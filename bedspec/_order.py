@@ -74,8 +74,13 @@ class ReferenceOrder:
         A FASTA file is ordered by the index beside it, its path plus `.fai`, or else by the
         sequence dictionary beside it, its path with `.dict` in place of its suffixes.
 
+        The file is read as by `ReferenceLengths.from_path()`, so every reference must have a name
+        and an integer length.
+
         Raises:
-            ValueError: If the file is of another kind, a FASTA file has neither beside it, or a
-                BAM file is not one.
+            ValueError: If the file is of another kind, a FASTA file has neither beside it, a BAM
+                file is not one, or a line of an index or header is malformed: it has no name, no
+                length (an `@SQ` line with no `LN` tag, or an index line with one column), or a
+                length that is not an integer.
         """
-        return cls(ReferenceLengths.from_path(path=path))
+        return cls(ReferenceLengths.from_path(path))
