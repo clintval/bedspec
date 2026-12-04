@@ -523,6 +523,38 @@ records = [Bed3("chr1", start=2, end=3), Bed3("chr2", start=7, end=8)]
 assert sorted(records, key=order) == [Bed3("chr2", start=7, end=8), Bed3("chr1", start=2, end=3)]
 ```
 
+### Region Strings
+
+Format a record as a 1-based closed region, as samtools and UCSC read it:
+
+```python
+from bedspec import Bed2, Bed3
+
+bait = Bed3("chr1", start=1_000, end=2_000)
+
+assert bait.region() == "chr1:1001-2000"
+assert Bed2("chr1", start=1_000).region() == "chr1:1001-1001"
+```
+
+Parse one back, with or without thousands separators:
+
+```python
+assert Bed3.from_region(region="chr1:1,001-2,000") == bait
+```
+
+A zero-length record ends one base before it starts, and parses back the same:
+
+```python
+insertion = Bed3("chr1", start=1_000, end=1_000)
+
+assert insertion.region() == "chr1:1001-1000"
+assert Bed3.from_region(region=insertion.region()) == insertion
+```
+
+A point writes both ends, since samtools reads `chr1:1001` as the rest of the reference.
+A region holds no strand, and a `Bed12` region spans its introns.
+A `BedPE` has a region for each end, as `pair.bed1.region()` and `pair.bed2.region()`.
+
 ### Custom BED Types
 
 To create a custom BED record, inherit from the relevant BED-type (`PointBed`, `SimpleBed`, `PairBed`).

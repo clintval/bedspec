@@ -1,4 +1,5 @@
 import dataclasses
+import re
 from abc import ABC
 from abc import abstractmethod
 from array import array
@@ -34,6 +35,11 @@ COMMENT_PREFIXES: set[str] = {"#", "browser", "track"}
 
 MISSING_FIELD: str = "."
 """The string used to indicate a missing field in a BED record."""
+
+_REGION: re.Pattern[str] = re.compile(
+    r"(?P<refname>.+):(?P<start>[0-9][0-9,]*)-(?P<end>[0-9][0-9,]*)"
+)
+"""A 1-based closed region string, split at its last colon, with optional thousands separators."""
 
 
 def _check_span(refname: str, start: int, end: int, suffix: str = "") -> None:
@@ -184,6 +190,14 @@ class PointBed(BedLike, ABC):
         """The length of this record."""
         return 1
 
+    @final
+    def region(self) -> str:
+        """Return this point as a 1-based closed region string, like `chr1:1001-1001`.
+
+        Both ends are written, since samtools reads `chr1:1001` as the rest of the reference.
+        """
+        return f"{self.refname}:{self.start + 1}-{self.start + 1}"
+
     @override
     def spans(self) -> Iterator[ReferenceSpan]:
         """Yield the one 1-length span of this point BED record."""
@@ -213,6 +227,15 @@ class SimpleBed(BedLike, ReferenceSpan, ABC):
     def __len__(self) -> int:
         """The length of this record."""
         return self.end - self.start
+
+    @final
+    def region(self) -> str:
+        """Return this record as a 1-based closed region string, like `chr1:1001-2000`.
+
+        A zero-length record ends one before it starts, like `chr1:1001-1000`, and strand is not
+        written.
+        """
+        return f"{self.refname}:{self.start + 1}-{self.end}"
 
     @override
     def spans(self) -> Iterator[ReferenceSpan]:
@@ -303,6 +326,30 @@ class Bed3(SimpleBed):
     refname: str
     start: int = field(kw_only=True)
     end: int = field(kw_only=True)
+
+    @classmethod
+    def from_region(cls, *, region: str) -> Self:
+        """Build a record from a 1-based closed region string, like `chr1:1,001-2,000`.
+
+        The reference name is everything before the last colon, both ends are required, and
+        thousands separators are allowed. An end one before the start is a zero-length record.
+
+        Raises:
+            ValueError: If the string is not `refname:start-end`, the start is less than 1, or the
+                end is more than one before the start.
+        """
+        match = _REGION.fullmatch(region)
+        if match is None:
+            raise ValueError(f"Invalid region '{region}'. Expected 'refname:start-end'!")
+        start = int(match["start"].replace(",", ""))
+        end = int(match["end"].replace(",", ""))
+        if start < 1:
+            raise ValueError(f"Invalid region '{region}'. The 1-based start must be at least 1!")
+        if end < start - 1:
+            raise ValueError(
+                f"Invalid region '{region}'. The end must not be more than one before the start!"
+            )
+        return cls(match["refname"], start=start - 1, end=end)
 
 
 @dataclass(slots=True, frozen=True)
