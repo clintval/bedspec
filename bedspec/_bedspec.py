@@ -1,5 +1,4 @@
 import dataclasses
-import re
 from abc import ABC
 from abc import abstractmethod
 from array import array
@@ -36,25 +35,31 @@ COMMENT_PREFIXES: set[str] = {"#", "browser", "track"}
 MISSING_FIELD: str = "."
 """The string used to indicate a missing field in a BED record."""
 
-_UNPRINTABLE: str = r"\s\x00-\x1f\x7f-\x9f"
-"""The whitespace and control characters a reference name in a region string must not hold."""
 
-_REFNAME: re.Pattern[str] = re.compile(rf"[^{_UNPRINTABLE}{{][^{_UNPRINTABLE}]*")
-"""A reference name that can be written unquoted in a region string."""
+def _plain_refname(refname: str) -> bool:
+    """Whether a reference name can be written unquoted in a region string."""
+    return _quotable(refname) and not refname.startswith("{")
 
-_POSITION: str = r"[0-9]{1,3}(?:,[0-9]{3}){1,5}|[0-9]{1,18}"
-"""A 1-based position of up to 18 digits, plain or with commas as thousands separators."""
 
-_REGION: re.Pattern[str] = re.compile(
-    rf"(?:\{{(?P<quoted>[^{_UNPRINTABLE}}}]+)\}}|(?P<refname>{_REFNAME.pattern}))"
-    + rf":(?P<start>{_POSITION})-(?P<end>{_POSITION})"
-)
-"""A 1-based closed region string, split at its last colon unless its reference name is braced."""
+def _quotable(refname: str) -> bool:
+    """Whether a reference name is free of whitespace and control characters."""
+    return refname != "" and refname.isprintable() and not any(char.isspace() for char in refname)
+
+
+def _position(text: str) -> int | None:
+    """A 1-based position of up to 18 digits, plain or with commas as thousands separators."""
+    head, *groups = text.split(",")
+    digits = head + "".join(groups)
+    if not (digits.isascii() and digits.isdigit()) or len(digits) > 18:
+        return None
+    if groups and (len(head) > 3 or any(len(group) != 3 for group in groups)):
+        return None
+    return int(digits)
 
 
 def _region(refname: str, start: int, end: int) -> str:
     """Format a 0-based half-open span as a 1-based closed region string."""
-    if _REFNAME.fullmatch(refname) is None:
+    if not _plain_refname(refname):
         raise ValueError(
             f"Cannot format reference name {refname!r} as a region. It must not start with '{{'"
             + " or hold whitespace or control characters!"
@@ -374,16 +379,20 @@ class Bed3(SimpleBed):
             ValueError: If the string is not `refname:start-end`, the start is less than 1, or the
                 end is before the start.
         """
-        match = _REGION.fullmatch(region)
-        if match is None:
+        refname, _, span = region.rpartition(":")
+        first, _, last = span.partition("-")
+        if refname.startswith("{") and refname.endswith("}") and "}" not in refname[1:-1]:
+            refname = refname[1:-1] if _quotable(refname[1:-1]) else ""
+        elif not _plain_refname(refname):
+            refname = ""
+        start, end = _position(first), _position(last)
+        if not refname or start is None or end is None:
             raise ValueError(f"Invalid region '{region}'. Expected 'refname:start-end'!")
-        start = int(match["start"].replace(",", ""))
-        end = int(match["end"].replace(",", ""))
         if start < 1:
             raise ValueError(f"Invalid region '{region}'. The 1-based start must be at least 1!")
         if end < start:
             raise ValueError(f"Invalid region '{region}'. The end must not be before the start!")
-        return cls(match["quoted"] or match["refname"], start=start - 1, end=end, **fields)
+        return cls(refname, start=start - 1, end=end, **fields)
 
 
 @dataclass(slots=True, frozen=True)
