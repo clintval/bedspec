@@ -38,6 +38,42 @@ MISSING_FIELD: str = "."
 """The string used to indicate a missing field in a BED record."""
 
 
+def _plain_refname(refname: str) -> bool:
+    """Whether a reference name can be written unquoted in a region string."""
+    return _quotable(refname) and not refname.startswith("{")
+
+
+def _quotable(refname: str) -> bool:
+    """Whether a reference name is free of whitespace and control characters."""
+    return refname != "" and refname.isprintable() and not any(char.isspace() for char in refname)
+
+
+def _position(text: str) -> int | None:
+    """A 1-based position of up to 18 digits, plain or with commas as thousands separators."""
+    head, *groups = text.split(",")
+    digits = head + "".join(groups)
+    if not (digits.isascii() and digits.isdigit()) or len(digits) > 18:
+        return None
+    if groups and (len(head) > 3 or any(len(group) != 3 for group in groups)):
+        return None
+    return int(digits)
+
+
+def _region(refname: str, start: int, end: int) -> str:
+    """Format a 0-based half-open span as a 1-based closed region string."""
+    if not _plain_refname(refname):
+        raise ValueError(
+            f"Cannot format reference name {refname!r} as a region. It must not start with '{{'"
+            + " or hold whitespace or control characters!"
+        )
+    if end <= start:
+        raise ValueError(
+            "Cannot format a zero-length record as a region, since a 1-based closed region holds"
+            + f" at least one base. Found refname '{refname}' with start and end {start}!"
+        )
+    return f"{refname}:{start + 1}-{end}"
+
+
 def _check_span(refname: str, start: int, end: int, suffix: str = "") -> None:
     """Check that a span is named, starts at or after 0, and ends at or after its start."""
     if not refname:
@@ -186,6 +222,18 @@ class PointBed(BedLike, ABC):
         """The length of this record."""
         return 1
 
+    @final
+    def to_region(self) -> str:
+        """Return this point as a 1-based closed region string, like `chr1:1001-1001`.
+
+        Both ends are written, since samtools reads `chr1:1001` as the rest of the reference.
+
+        Raises:
+            ValueError: If the reference name starts with `{` or holds whitespace or control
+                characters.
+        """
+        return _region(self.refname, self.start, self.start + 1)
+
     @override
     def spans(self) -> Iterator[ReferenceSpan]:
         """Yield the one 1-length span of this point BED record."""
@@ -215,6 +263,19 @@ class SimpleBed(BedLike, ReferenceSpan, ABC):
     def __len__(self) -> int:
         """The length of this record."""
         return self.end - self.start
+
+    @final
+    def to_region(self) -> str:
+        """Return this record as a 1-based closed region string, like `chr1:1001-2000`.
+
+        Strand is not written.
+
+        Raises:
+            ValueError: If the record is zero-length, which htslib would read as the whole
+                reference or reject, or if the reference name starts with `{` or holds whitespace
+                or control characters.
+        """
+        return _region(self.refname, self.start, self.end)
 
     @override
     def spans(self) -> Iterator[ReferenceSpan]:
@@ -305,6 +366,35 @@ class Bed3(SimpleBed):
     refname: str
     start: int = field(kw_only=True)
     end: int = field(kw_only=True)
+
+    @classmethod
+    def from_region(cls, region: str, /, **fields: Any) -> Self:
+        """Build a record from a 1-based closed region string, like `chr1:1,001-2,000`.
+
+        The reference name is everything before the last colon, or a brace-quoted name, like
+        `{chr1:1}` in `{chr1:1}:1-2`, as htslib reads it, and must not hold whitespace or control
+        characters. Both ends are required, each up to 18 ASCII digits, written plain or with
+        commas as thousands separators. Any other fields of the record are given as keywords, which
+        may include one called `region`.
+
+        Raises:
+            ValueError: If the string is not `refname:start-end`, the start is less than 1, or the
+                end is before the start.
+        """
+        refname, _, span = region.rpartition(":")
+        first, _, last = span.partition("-")
+        if refname.startswith("{") and refname.endswith("}") and "}" not in refname[1:-1]:
+            refname = refname[1:-1] if _quotable(refname[1:-1]) else ""
+        elif not _plain_refname(refname):
+            refname = ""
+        start, end = _position(first), _position(last)
+        if not refname or start is None or end is None:
+            raise ValueError(f"Invalid region '{region}'. Expected 'refname:start-end'!")
+        if start < 1:
+            raise ValueError(f"Invalid region '{region}'. The 1-based start must be at least 1!")
+        if end < start:
+            raise ValueError(f"Invalid region '{region}'. The end must not be before the start!")
+        return cls(refname, start=start - 1, end=end, **fields)
 
 
 @dataclass(slots=True, frozen=True)
