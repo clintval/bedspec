@@ -14,6 +14,7 @@ from enum import Enum
 from enum import unique
 from itertools import accumulate
 from itertools import chain
+from operator import index
 from types import TracebackType
 from typing import Any
 from typing import ClassVar
@@ -1016,7 +1017,8 @@ class Territory(Iterable[Bed3]):
         span, or a span on a reference this territory holds no bases on, has none held.
 
         Raises:
-            TypeError: If the spans of the feature cannot be found.
+            TypeError: If the spans of the feature cannot be found, or a span's start or end is not
+                an integer.
             ValueError: If a span has no reference name, starts before 0, or ends before it starts.
         """
         return self._covered(feature)[0]
@@ -1027,7 +1029,8 @@ class Territory(Iterable[Bed3]):
         The fraction is `covered_bases()` divided by the length of the feature's `territory()`.
 
         Raises:
-            TypeError: If the spans of the feature cannot be found.
+            TypeError: If the spans of the feature cannot be found, or a span's start or end is not
+                an integer.
             ValueError: If a span is invalid, or if the feature holds no bases, like a zero-length
                 span or an unmapped read.
         """
@@ -1040,9 +1043,9 @@ class Territory(Iterable[Bed3]):
         """Return the number of bases of a feature this territory holds, and the feature's bases."""
         spans = tuple(_spans(feature))
         if len(spans) == 1:
-            span = spans[0]
-            _check_span(span.refname, span.start, span.end)
-            return self._held(span.refname, span.start, span.end), span.end - span.start
+            refname, start, end = spans[0].refname, index(spans[0].start), index(spans[0].end)
+            _check_span(refname, start, end)
+            return self._held(refname, start, end), end - start
         covered = length = 0
         for refname, bounds in _grouped(spans).items():
             for start, end in zip(bounds[::2], bounds[1::2], strict=True):

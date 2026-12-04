@@ -424,6 +424,40 @@ def test_covered_bases_refuses_an_invalid_or_unlocatable_feature() -> None:
             _ = count(("chr1", 0, 5))
 
 
+def test_covered_bases_refuses_a_coordinate_that_is_not_an_integer() -> None:
+    """Test that a span with a float start or end is refused, as building a territory does."""
+    territory = chr1((0, 100))
+    start: Any = 12.5
+    end: Any = 18.5
+    with pytest.raises(TypeError, match="cannot be interpreted as an integer"):
+        _ = Territory([Span("chr1", start, end)])
+    for count in (territory.covered_bases, territory.covered_fraction):
+        with pytest.raises(TypeError, match="cannot be interpreted as an integer"):
+            _ = count(Span("chr1", start, end))
+
+
+def test_covered_bases_returns_python_numbers_for_numpy_coordinates() -> None:
+    """Test that spans with numpy integer coordinates are counted as plain ints and floats."""
+    numpy = pytest.importorskip("numpy")
+    territory = chr1((10, 20), (30, 40))
+    single = Span("chr1", numpy.int64(15), numpy.int64(35))
+    several = Blocked("chr1", start=numpy.int64(18), end=numpy.int64(32))
+    for feature, bases in ((single, 10), (several, 4)):
+        assert territory.covered_bases(feature) == bases
+        assert type(territory.covered_bases(feature)) is int
+        assert type(territory.covered_fraction(feature)) is float
+
+
+def test_covered_bases_of_combined_territories() -> None:
+    """Test that territories built with union and difference count the bases they hold."""
+    first, second = chr1((0, 10), (20, 30)), chr1((5, 25))
+    target = Bed3("chr1", start=0, end=40)
+    assert (first | second).covered_bases(target) == 30
+    assert (first - second).covered_bases(target) == 10
+    assert (second - first).covered_bases(target) == 10
+    assert (first - first).covered_bases(target) == 0
+
+
 def test_covered_bases_leaves_a_territory_equal_and_hashed_the_same() -> None:
     """Test that counting bases changes neither a territory's equality nor its hash."""
     territory, same = chr1((0, 10), (20, 30)), chr1((0, 10), (20, 30))
