@@ -32,6 +32,7 @@ from ._bedspec import Territory
 from ._bedspec import register_locatable
 from ._order import ReferenceOrder
 from ._reader import BedReader
+from ._reference import ReferenceLengths
 from ._writer import BedWriter
 
 __all__ = [
@@ -62,6 +63,7 @@ __all__ = [
     "Named",
     "PairBed",
     "PointBed",
+    "ReferenceLengths",
     "ReferenceOrder",
     "ReferenceSpan",
     "SimpleBed",

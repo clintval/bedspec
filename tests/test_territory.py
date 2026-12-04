@@ -1,4 +1,7 @@
+import pickle
 from collections.abc import Iterator
+from copy import copy
+from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import replace
 from itertools import pairwise
@@ -21,6 +24,7 @@ from bedspec import BedStrand
 from bedspec import BedWriter
 from bedspec import ReferenceSpan
 from bedspec import Territory
+from bedspec import register_locatable
 
 
 @dataclass(frozen=True)
@@ -306,6 +310,177 @@ def test_in_is_false_for_anything_that_is_not_a_span() -> None:
     territory = chr1((0, 10))
     assert "chr1" not in territory
     assert ("chr1", 5) not in territory
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        pytest.param(10, 20, 10, id="exactly-one-span"),
+        pytest.param(12, 18, 6, id="inside-one-span"),
+        pytest.param(5, 15, 5, id="over-a-start"),
+        pytest.param(15, 25, 5, id="over-an-end"),
+        pytest.param(19, 31, 2, id="one-base-of-each-span"),
+        pytest.param(0, 50, 20, id="across-a-gap"),
+        pytest.param(20, 30, 0, id="exactly-the-gap"),
+        pytest.param(0, 10, 0, id="abutting-a-start"),
+        pytest.param(40, 50, 0, id="abutting-an-end"),
+        pytest.param(15, 15, 0, id="zero-length-inside"),
+        pytest.param(20, 20, 0, id="zero-length-at-an-end"),
+    ],
+)
+def test_covered_bases_counts_the_bases_of_a_span_held(start: int, end: int, expected: int) -> None:
+    """Test that covered_bases counts the 0-based half-open bases of a span a territory holds."""
+    territory = chr1((10, 20), (30, 40))
+    assert territory.covered_bases(Bed3("chr1", start=start, end=end)) == expected
+    assert territory.covered_bases(Span("chr1", start, end)) == expected
+
+
+def test_covered_bases_agrees_with_counting_every_base() -> None:
+    """Test that covered_bases agrees with counting each base, for every span in a range."""
+    territory = chr1((3, 8), (8, 12), (10, 15), (20, 21), (30, 45), (33, 36))
+    bases = {position for span in territory for position in range(span.start, span.end)}
+    for start in range(50):
+        for end in range(start, 50):
+            expected = len(bases & set(range(start, end)))
+            assert territory.covered_bases(Bed3("chr1", start=start, end=end)) == expected
+
+
+def test_covered_bases_counts_overlapping_features_once() -> None:
+    """Test that bases held by several overlapping features of a territory count once."""
+    genes = chr1((0, 100), (50, 150), (60, 70), (150, 160))
+    target = Bed3("chr1", start=0, end=200)
+    assert genes.covered_bases(target) == 160
+    assert genes.covered_fraction(target) == 0.8
+
+
+def test_covered_bases_is_zero_off_the_territory() -> None:
+    """Test that a span on a reference without bases, or of an empty territory, has none held."""
+    assert chr1((0, 10)).covered_bases(Bed3("chr2", start=0, end=10)) == 0
+    assert chr1((0, 10)).covered_fraction(Bed3("chr2", start=0, end=10)) == 0.0
+    assert Territory().covered_bases(Bed3("chr1", start=0, end=10)) == 0
+
+
+def test_covered_bases_ignores_strands() -> None:
+    """Test that a span counts the same bases held on either strand or none."""
+    territory = Territory([
+        Bed6("chr1", start=0, end=10, name=None, score=None, strand=BedStrand.Negative)
+    ])
+    for strand in (BedStrand.Positive, BedStrand.Negative, None):
+        span = Bed6("chr1", start=5, end=15, name=None, score=None, strand=strand)
+        assert territory.covered_bases(span) == 5
+
+
+def test_covered_bases_counts_the_territory_of_a_bed_record() -> None:
+    """Test that a BED record counts the bases of its territory, each once."""
+    territory = chr1((0, 1_000))
+    transcript = bed12(100, ((0, 10), (40, 20), (90, 10)))
+    assert territory.covered_bases(transcript) == 40
+    assert chr1((100, 150)).covered_bases(transcript) == 20
+    assert chr1((110, 140)).covered_bases(transcript) == 0
+    assert territory.covered_bases(Bed2("chr1", 5)) == 1
+    assert territory.covered_bases(pair("chr1", 10, 30, "chr1", 20, 40)) == 30
+    assert territory.covered_bases(pair("chr1", 10, 30, "chr2", 20, 40)) == 20
+    assert territory.covered_bases(Blocked("chr1", start=10, end=30)) == 4
+    assert territory.covered_bases(Blocked("chr1", start=10, end=13)) == 3
+
+
+def test_covered_fraction_divides_by_the_bases_of_the_feature() -> None:
+    """Test that covered_fraction divides the bases held by the bases of the feature's territory."""
+    territory = chr1((10, 20), (30, 40))
+    assert territory.covered_fraction(Bed3("chr1", start=10, end=20)) == 1.0
+    assert territory.covered_fraction(Bed3("chr1", start=15, end=35)) == 0.5
+    assert territory.covered_fraction(Bed3("chr1", start=20, end=30)) == 0.0
+    assert chr1((100, 150)).covered_fraction(bed12(100, ((0, 10), (40, 20), (90, 10)))) == 0.5
+    assert territory.covered_fraction(pair("chr1", 10, 30, "chr1", 20, 40)) == 2 / 3
+
+
+def test_covered_fraction_of_a_feature_without_bases_is_refused() -> None:
+    """Test that the fraction of a zero-length span or a feature with no spans is undefined."""
+    territory = chr1((10, 20))
+    with pytest.raises(ValueError, match="no bases"):
+        _ = territory.covered_fraction(Bed3("chr1", start=15, end=15))
+    with pytest.raises(ValueError, match="no bases"):
+        _ = territory.covered_fraction(Bed3("chr2", start=15, end=15))
+    with register_locatable(Span, lambda _: []):
+        assert territory.covered_bases(Span("chr1", 10, 20)) == 0
+        with pytest.raises(ValueError, match="no bases"):
+            _ = territory.covered_fraction(Span("chr1", 10, 20))
+
+
+def test_covered_bases_uses_a_registered_function() -> None:
+    """Test that a registered record counts the bases of the spans its function returns."""
+    territory = chr1((0, 100))
+    with register_locatable(Span, lambda span: [Span(span.refname, span.start, span.start + 1)]):
+        assert territory.covered_bases(Span("chr1", 10, 50)) == 1
+    assert territory.covered_bases(Span("chr1", 10, 50)) == 40
+
+
+def test_covered_bases_refuses_an_invalid_or_unlocatable_feature() -> None:
+    """Test that an invalid span or a feature without spans to find is refused."""
+    territory = chr1((0, 10))
+    for count in (territory.covered_bases, territory.covered_fraction):
+        with pytest.raises(ValueError, match="end must be greater than or equal to start!"):
+            _ = count(Span("chr1", 5, 4))
+        with pytest.raises(ValueError, match="start must be greater than or equal to 0!"):
+            _ = count(Span("chr1", -1, 5))
+        with pytest.raises(TypeError, match="Cannot find the spans"):
+            _ = count(("chr1", 0, 5))
+
+
+def test_covered_bases_refuses_a_coordinate_that_is_not_an_integer() -> None:
+    """Test that a span with a float start or end is refused, as building a territory does."""
+    territory = chr1((0, 100))
+    start: Any = 12.5
+    end: Any = 18.5
+    with pytest.raises(TypeError, match="cannot be interpreted as an integer"):
+        _ = Territory([Span("chr1", start, end)])
+    for count in (territory.covered_bases, territory.covered_fraction):
+        with pytest.raises(TypeError, match="cannot be interpreted as an integer"):
+            _ = count(Span("chr1", start, end))
+
+
+def test_covered_bases_returns_python_numbers_for_numpy_coordinates() -> None:
+    """Test that spans with numpy integer coordinates are counted as plain ints and floats."""
+    numpy = pytest.importorskip("numpy")
+    territory = chr1((10, 20), (30, 40))
+    single = Span("chr1", numpy.int64(15), numpy.int64(35))
+    several = Blocked("chr1", start=numpy.int64(18), end=numpy.int64(32))
+    for feature, bases in ((single, 10), (several, 4)):
+        assert territory.covered_bases(feature) == bases
+        assert type(territory.covered_bases(feature)) is int
+        assert type(territory.covered_fraction(feature)) is float
+
+
+def test_a_queried_territory_pickles_and_copies_the_same() -> None:
+    """Test that a territory pickles and copies to an equal territory after it has been queried."""
+    territory = chr1((10, 20), (30, 40)) | Territory([Bed3("chr2", start=0, end=5)])
+    target = Bed3("chr1", start=15, end=35)
+    assert territory.covered_bases(target) == 10
+    for restored in (pickle.loads(pickle.dumps(territory)), copy(territory), deepcopy(territory)):
+        assert restored == territory
+        assert hash(restored) == hash(territory)
+        assert restored.covered_bases(target) == 10
+        assert restored.covered_bases(Bed3("chr2", start=0, end=10)) == 5
+
+
+def test_covered_bases_of_combined_territories() -> None:
+    """Test that territories built with union and difference count the bases they hold."""
+    first, second = chr1((0, 10), (20, 30)), chr1((5, 25))
+    target = Bed3("chr1", start=0, end=40)
+    assert (first | second).covered_bases(target) == 30
+    assert (first - second).covered_bases(target) == 10
+    assert (second - first).covered_bases(target) == 10
+    assert (first - first).covered_bases(target) == 0
+
+
+def test_covered_bases_leaves_a_territory_equal_and_hashed_the_same() -> None:
+    """Test that counting bases changes neither a territory's equality nor its hash."""
+    territory, same = chr1((0, 10), (20, 30)), chr1((0, 10), (20, 30))
+    combined = territory & chr1((5, 25))
+    assert territory.covered_bases(Bed3("chr1", start=0, end=30)) == 20
+    assert combined.covered_bases(Bed3("chr1", start=0, end=30)) == 10
+    assert territory == same
+    assert hash(territory) == hash(same)
 
 
 def test_a_point_adds_its_base() -> None:
@@ -651,4 +826,6 @@ def test_territories_agree_with_sets_of_bases_on_random_features() -> None:
                 assert territory.contains(refname, position) is ((refname, position) in bases)
         for feature in second:
             assert (feature in territory) is is_held(feature, bases)
+            assert territory.covered_bases(feature) == len(bases & bases_of([feature]))
+            assert territory.covered_bases(feature) == (territory & feature.territory()).length
             assert held(feature.territory()) == bases_of([feature])

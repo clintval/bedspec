@@ -506,6 +506,24 @@ assert not share.contains("chr1", 27)
 assert Bed3("chr1", start=25, end=27) in share
 ```
 
+Count the bases of a span or BED record that a territory holds with `covered_bases()`, or get their fraction with `covered_fraction()`, which matches `bedtools coverage` for a single-span record but divides a `Bed12` by its blocks, not by its whole extent as `bedtools coverage` without `-split` does:
+
+```python
+genes = Territory([
+    Bed3("chr1", start=100, end=1_300),
+    Bed3("chr1", start=900, end=1_600),
+    Bed3("chr1", start=2_000, end=2_200),
+])
+target = Bed3("chr1", start=0, end=2_400)
+
+assert genes.covered_bases(target) == 1_700
+assert genes.covered_fraction(target) == 1_700 / 2_400
+```
+
+Overlapping genes count each base once, since the territory joins them, and strands are ignored.
+A span on a reference the territory holds nothing on has no bases covered, and the fraction of a zero-length span raises a `ValueError`.
+Build the territory once, since each query is a binary search of the spans on its reference.
+
 A BED record adds every one of its spans, so a `BedPE` adds both of its ends and a `Bed12` only its blocks, the same bases as its own `territory()`.
 Spans are yielded as `Bed3` records, by start within each reference, with references in the order they were first added.
 Territories are immutable, hashable, and equal when they hold the same bases.
@@ -522,6 +540,55 @@ records = [Bed3("chr1", start=2, end=3), Bed3("chr2", start=7, end=8)]
 
 assert sorted(records, key=order) == [Bed3("chr2", start=7, end=8), Bed3("chr1", start=2, end=3)]
 ```
+
+### Reference Lengths
+
+A `ReferenceLengths` holds the length of each reference sequence, in order:
+
+```python
+from bedspec import ReferenceLengths
+
+lengths = ReferenceLengths({"chr2": 100, "chr1": 200})
+
+assert lengths["chr2"] == 100
+assert list(lengths) == ["chr2", "chr1"]
+assert sum(lengths.values()) == 300
+```
+
+Read them with `ReferenceLengths.from_path()` from the same files as a `ReferenceOrder`.
+Iterating yields the names in order, so lengths also sort records:
+
+```python
+assert sorted(records, key=ReferenceOrder(lengths)) == sorted(records, key=order)
+```
+
+Pad a record, then clamp it to the end of its reference, keeping its type:
+
+```python
+from dataclasses import replace
+
+target = Bed4("chr2", start=80, end=95, name="T1")
+padded = replace(target, start=max(target.start - 10, 0), end=target.end + 10)
+
+assert lengths.clamp(padded) == Bed4("chr2", start=70, end=100, name="T1")
+```
+
+A record on another reference raises, as does one wholly past the end of its reference: starting at or past the end with a nonzero length.
+A thick part past the end is clamped too, but a `Bed12` whose blocks run past the end, or a `NarrowPeak` whose peak does, raises, since its last block or peak would fall outside the clamped record.
+
+Lengths equal other `ReferenceLengths` of the same references in the same order, never a `dict`, which compares without regard to order.
+
+The `territory()` method holds every base, to check bounds or find the bases outside a set of targets:
+
+```python
+genome = lengths.territory()
+
+assert Bed3("chr2", start=90, end=100) in genome
+assert Bed3("chr2", start=90, end=101) not in genome
+assert (genome - Territory([target])).length == 285
+```
+
+A zero-length reference holds no bases, so no record on it is in the territory, not even a zero-length one.
 
 ### Custom BED Types
 

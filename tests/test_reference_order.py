@@ -203,3 +203,20 @@ def test_a_bam_header_with_a_negative_length_or_count_raises(tmp_path: Path, fie
     _ = corrupt.write_bytes(gzip.compress(body))
     with pytest.raises(ValueError, match=r"corrupt\.bam has a corrupt header"):
         _ = ReferenceOrder.from_path(corrupt)
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "message"),
+    [
+        ("reference.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\n", "Line 2 of .*has no SN or LN"),
+        ("reference.fa.fai", "chr1\n", "Line 1 of .*no tab-separated length"),
+    ],
+)
+def test_a_reference_with_no_length_raises(
+    tmp_path: Path, name: str, content: str, message: str
+) -> None:
+    """Test that an order read from a file holding a reference with no length raises."""
+    path = tmp_path / name
+    _ = path.write_text(content)
+    with pytest.raises(ValueError, match=message):
+        _ = ReferenceOrder.from_path(path)
