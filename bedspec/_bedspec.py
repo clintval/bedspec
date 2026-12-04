@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from enum import Enum
 from enum import unique
+from itertools import accumulate
 from itertools import chain
 from types import TracebackType
 from typing import Any
@@ -896,6 +897,29 @@ def _merged(spans: list[tuple[int, int]]) -> "array[int]":
     return bounds
 
 
+def _grouped(spans: Iterable[ReferenceSpan]) -> dict[str, "array[int]"]:
+    """Return the merged bounds of the given spans on each reference, checking every span.
+
+    Raises:
+        ValueError: If a span has no reference name, starts before 0, or ends before it starts.
+    """
+    starts_and_ends: dict[str, list[tuple[int, int]]] = {}
+    for span in spans:
+        _check_span(span.refname, span.start, span.end)
+        if span.start < span.end:
+            starts_and_ends.setdefault(span.refname, []).append((span.start, span.end))
+    return {refname: _merged(pairs) for refname, pairs in starts_and_ends.items()}
+
+
+def _held_before(bounds: "array[int]", lengths_before: "array[int]", position: int) -> int:
+    """Return the number of bases held before a position, given the bases before each span."""
+    index = bisect_right(bounds, position)
+    held = lengths_before[index // 2]
+    if index % 2 == 1:
+        held += position - bounds[index - 1]
+    return held
+
+
 def _swept(first: "array[int]", second: "array[int]", keep: _Keep) -> "array[int]":
     """Return the bounds of the bases kept, sweeping the bounds of two references in step."""
     bounds = array("q")
@@ -936,10 +960,11 @@ class Territory(Iterable[Bed3]):
     first.
 
     Building a territory sorts the spans of each reference, and combining two territories sweeps
-    their spans once.
+    their spans once. Counting the bases of a span it holds with `covered_bases()` is a binary
+    search of the spans of the span's reference.
     """
 
-    __slots__ = ("_bounds",)
+    __slots__ = ("_bounds", "_lengths_before")
 
     def __init__(self, features: Iterable[Locatable] = ()) -> None:
         """Build the territory of the given spans, BED records, and registered records.
@@ -948,15 +973,8 @@ class Territory(Iterable[Bed3]):
             TypeError: If the spans of a feature cannot be found.
             ValueError: If a span has no reference name, starts before 0, or ends before it starts.
         """
-        spans: dict[str, list[tuple[int, int]]] = {}
-        for feature in features:
-            for span in _spans(feature):
-                _check_span(span.refname, span.start, span.end)
-                if span.start < span.end:
-                    spans.setdefault(span.refname, []).append((span.start, span.end))
-        self._bounds: dict[str, array[int]] = {
-            refname: _merged(starts_and_ends) for refname, starts_and_ends in spans.items()
-        }
+        self._bounds: dict[str, array[int]] = _grouped(chain.from_iterable(map(_spans, features)))
+        self._lengths_before: dict[str, array[int]] = {}
 
     @property
     def length(self) -> int:
@@ -989,6 +1007,62 @@ class Territory(Iterable[Bed3]):
             elif not (span.start == span.end and index > 0 and bounds[index - 1] == span.start):
                 return False
         return True
+
+    def covered_bases(self, feature: Locatable) -> int:
+        """Return the number of bases of a feature that this territory holds.
+
+        The bases of a feature are those of its `territory()`, so a base two of its spans share is
+        counted once and a `Bed12` is counted by its blocks. Strands are ignored, and a zero-length
+        span, or a span on a reference this territory holds no bases on, has none held.
+
+        Raises:
+            TypeError: If the spans of the feature cannot be found.
+            ValueError: If a span has no reference name, starts before 0, or ends before it starts.
+        """
+        return self._covered(feature)[0]
+
+    def covered_fraction(self, feature: Locatable) -> float:
+        """Return the fraction of the bases of a feature that this territory holds.
+
+        The fraction is `covered_bases()` divided by the length of the feature's `territory()`.
+
+        Raises:
+            TypeError: If the spans of the feature cannot be found.
+            ValueError: If a span is invalid, or if the feature holds no bases, like a zero-length
+                span or an unmapped read.
+        """
+        covered, length = self._covered(feature)
+        if length == 0:
+            raise ValueError(f"The fraction of a feature with no bases is undefined: {feature!r}")
+        return covered / length
+
+    def _covered(self, feature: Locatable) -> tuple[int, int]:
+        """Return the number of bases of a feature this territory holds, and the feature's bases."""
+        spans = tuple(_spans(feature))
+        if len(spans) == 1:
+            span = spans[0]
+            _check_span(span.refname, span.start, span.end)
+            return self._held(span.refname, span.start, span.end), span.end - span.start
+        covered = length = 0
+        for refname, bounds in _grouped(spans).items():
+            for start, end in zip(bounds[::2], bounds[1::2], strict=True):
+                covered += self._held(refname, start, end)
+                length += end - start
+        return covered, length
+
+    def _held(self, refname: str, start: int, end: int) -> int:
+        """Return the number of bases this territory holds from a start to an end on a reference."""
+        bounds = self._bounds.get(refname)
+        if bounds is None or start >= end:
+            return 0
+        lengths_before = self._lengths_before.get(refname)
+        if lengths_before is None:
+            lengths = (last - first for first, last in zip(bounds[::2], bounds[1::2], strict=True))
+            lengths_before = array("q", accumulate(lengths, initial=0))
+            self._lengths_before[refname] = lengths_before
+        return _held_before(bounds, lengths_before, end) - _held_before(
+            bounds, lengths_before, start
+        )
 
     @override
     def __iter__(self) -> Iterator[Bed3]:

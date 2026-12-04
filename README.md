@@ -506,6 +506,25 @@ assert not share.contains("chr1", 27)
 assert Bed3("chr1", start=25, end=27) in share
 ```
 
+Count the bases of a span or BED record that a territory holds with `covered_bases()`, or get their fraction with `covered_fraction()`, the fraction `bedtools coverage` reports:
+
+```python
+genes = Territory([
+    Bed3("chr1", start=100, end=1_300),
+    Bed3("chr1", start=900, end=1_600),
+    Bed3("chr1", start=2_000, end=2_200),
+])
+target = Bed3("chr1", start=0, end=2_400)
+
+assert genes.covered_bases(target) == 1_700
+assert genes.covered_fraction(target) == 1_700 / 2_400
+```
+
+Overlapping genes count each base once, since the territory joins them, and strands are ignored.
+A record of several spans counts the bases of its own territory, so a `Bed12` counts only its blocks.
+A span on a reference the territory holds nothing on has no bases covered, and the fraction of a zero-length span raises a `ValueError`.
+Build the territory once, since each query is a binary search of the spans on its reference.
+
 A BED record adds every one of its spans, so a `BedPE` adds both of its ends and a `Bed12` only its blocks, the same bases as its own `territory()`.
 Spans are yielded as `Bed3` records, by start within each reference, with references in the order they were first added.
 Territories are immutable, hashable, and equal when they hold the same bases.
