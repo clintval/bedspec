@@ -14,7 +14,9 @@ from enum import Enum
 from enum import unique
 from itertools import accumulate
 from itertools import chain
+from numbers import Real
 from operator import index
+from types import NoneType
 from types import TracebackType
 from typing import Any
 from typing import ClassVar
@@ -116,6 +118,81 @@ def _check_score(score: int | None) -> None:
         raise ValueError("score must be between 0 and 1000!")
 
 
+_Kind: TypeAlias = tuple[str, Callable[[Any], Any]]
+"""A description of a field's type, and a function converting a value into it or raising."""
+
+
+def _convert_fields(record: object, **kinds: _Kind) -> None:
+    """Convert each given field of a record into its type, or raise with the field and value.
+
+    Raises:
+        TypeError: If a field holds a value of another type that cannot stand for its type.
+        ValueError: If a field holds text that is not the BED text of a value of its type.
+    """
+    for name, (expected, convert) in kinds.items():
+        value = getattr(record, name)
+        try:
+            converted = convert(value)
+        except (TypeError, ValueError) as error:
+            raise type(error)(
+                f"{name} must be {expected}, not {type(value).__name__} {value!r}!"
+            ) from error
+        if converted is not value:
+            object.__setattr__(record, name, converted)
+
+
+def _optional(convert: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    """Return a conversion that also allows None."""
+    return lambda value: None if value is None else convert(value)
+
+
+def _as_text(value: Any) -> str:
+    """Return text as it is, refusing anything else."""
+    if not isinstance(value, str):
+        raise TypeError
+    return value
+
+
+def _as_int(value: Any) -> int:
+    """Return an integer, like a numpy integer, as an int, refusing a bool, text, or a float."""
+    if isinstance(value, bool):
+        raise TypeError
+    return index(value)
+
+
+def _as_float(value: Any) -> float:
+    """Return a real number, like an int or a numpy float, as a float, refusing a bool or text."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError
+    return float(value)
+
+
+def _as_ints(value: Any) -> tuple[int, ...]:
+    """Return a tuple or list of integers as a tuple of ints."""
+    if not isinstance(value, tuple | list):
+        raise TypeError
+    return tuple(map(_as_int, cast("Iterable[Any]", value)))
+
+
+def _as_texts(value: Any) -> tuple[str, ...]:
+    """Return a tuple or list of text as a tuple of text."""
+    if not isinstance(value, tuple | list):
+        raise TypeError
+    return tuple(map(_as_text, cast("Iterable[Any]", value)))
+
+
+_STR_OR_NONE: frozenset[type] = frozenset({str, NoneType})
+_INT_OR_NONE: frozenset[type] = frozenset({int, NoneType})
+
+_TEXT: _Kind = ("a str", _as_text)
+_MAYBE_TEXT: _Kind = ("a str or None", _optional(_as_text))
+_INT: _Kind = ("an int", _as_int)
+_MAYBE_INT: _Kind = ("an int or None", _optional(_as_int))
+_FLOAT: _Kind = ("a float", _as_float)
+_MAYBE_INTS: _Kind = ("a tuple of int or None", _optional(_as_ints))
+_TEXTS: _Kind = ("a tuple of str", _as_texts)
+
+
 @runtime_checkable
 class DataclassInstance(Protocol):
     """A protocol for objects that are dataclass instances."""
@@ -212,6 +289,8 @@ class PointBed(BedLike, ABC):
 
     def __post_init__(self) -> None:
         """Validate this point BED record."""
+        if not (type(self.refname) is str and type(self.start) is int):
+            _convert_fields(self, refname=_TEXT, start=_INT)
         if not self.refname:
             raise ValueError("refname must not be empty!")
         if self.start < 0:
@@ -257,6 +336,8 @@ class SimpleBed(BedLike, ReferenceSpan, ABC):
 
     def __post_init__(self) -> None:
         """Validate this linear BED record."""
+        if not (type(self.refname) is str and type(self.start) is int and type(self.end) is int):
+            _convert_fields(self, refname=_TEXT, start=_INT, end=_INT)
         _check_span(self.refname, self.start, self.end)
 
     @final
@@ -303,6 +384,23 @@ class PairBed(BedLike, ABC):
 
     def __post_init__(self) -> None:
         """Validate this pair of BED records."""
+        if not (
+            type(self.refname1) is str
+            and type(self.start1) is int
+            and type(self.end1) is int
+            and type(self.refname2) is str
+            and type(self.start2) is int
+            and type(self.end2) is int
+        ):
+            _convert_fields(
+                self,
+                refname1=_TEXT,
+                start1=_INT,
+                end1=_INT,
+                refname2=_TEXT,
+                start2=_INT,
+                end2=_INT,
+            )
         _check_span(self.refname1, self.start1, self.end1, suffix="1")
         _check_span(self.refname2, self.start2, self.end2, suffix="2")
 
@@ -333,6 +431,8 @@ class BedColor:
 
     def __post_init__(self) -> None:
         """Validate that all color values are well-formatted."""
+        if not (type(self.r) is int and type(self.g) is int and type(self.b) is int):
+            _convert_fields(self, r=_INT, g=_INT, b=_INT)
         if any(value > 255 or value < 0 for value in (self.r, self.g, self.b)):
             raise ValueError(f"RGB color values must be in the range [0, 255] but found: {self}")
 
@@ -349,6 +449,74 @@ class BedColor:
     def __str__(self) -> str:
         """Return a comma-delimited string representation of this BED color."""
         return f"{self.r},{self.g},{self.b}"
+
+
+_STRANDS: dict[str, BedStrand | None] = {
+    BedStrand.Positive.value: BedStrand.Positive,
+    BedStrand.Negative.value: BedStrand.Negative,
+    MISSING_FIELD: None,
+}
+"""The strand, or None, that the BED text of each strand stands for."""
+
+
+def _as_strand(value: Any) -> BedStrand | None:
+    """Return a strand, or None, given as itself or as its BED text: `+`, `-` or `.`."""
+    if value is None or isinstance(value, BedStrand):
+        return value
+    if not isinstance(value, str):
+        raise TypeError
+    if value not in _STRANDS:
+        raise ValueError
+    return _STRANDS[value]
+
+
+def _as_color(value: Any) -> BedColor | None:
+    """Return a color, or None, given as itself or as its BED text: `r,g,b` or `0`."""
+    if value is None or isinstance(value, BedColor):
+        return value
+    if not isinstance(value, str):
+        raise TypeError
+    return None if value == "0" else BedColor.from_string(value)
+
+
+_STRAND_OR_NONE: frozenset[type] = frozenset({BedStrand, NoneType})
+_COLOR_OR_NONE: frozenset[type] = frozenset({BedColor, NoneType})
+
+_STRAND: _Kind = ("a BedStrand, '+', '-', '.' or None", _as_strand)
+_COLOR: _Kind = ("a BedColor, 'r,g,b', '0' or None", _as_color)
+
+
+def _is_tuple_of_int(values: tuple[int, ...]) -> bool:
+    """Return whether a value is a tuple of ints, with no int subclass like bool among them."""
+    return type(values) is tuple and not [value for value in values if type(value) is not int]
+
+
+def _convert_thick_and_color(record: "Bed9 | Bed12") -> None:
+    """Convert the fields a BED9 or BED12 record has from name to color into their types."""
+    if not (
+        type(record.name) in _STR_OR_NONE
+        and type(record.score) in _INT_OR_NONE
+        and type(record.strand) in _STRAND_OR_NONE
+        and type(record.thick_start) in _INT_OR_NONE
+        and type(record.thick_end) in _INT_OR_NONE
+        and type(record.item_rgb) in _COLOR_OR_NONE
+    ):
+        _convert_fields(
+            record,
+            name=_MAYBE_TEXT,
+            score=_MAYBE_INT,
+            strand=_STRAND,
+            thick_start=_MAYBE_INT,
+            thick_end=_MAYBE_INT,
+            item_rgb=_COLOR,
+        )
+
+
+def _convert_extra(record: "Bed3N | Bed4N | Bed5N | Bed6N | Bed9N | Bed12N") -> None:
+    """Convert the extra columns of a BED+N record into a tuple of text."""
+    extra = record.extra
+    if not (type(extra) is tuple and not [value for value in extra if type(value) is not str]):
+        _convert_fields(record, extra=_TEXTS)
 
 
 @dataclass(slots=True, frozen=True)
@@ -410,6 +578,8 @@ class Bed4(SimpleBed):
     def __post_init__(self) -> None:
         """Validate this BED4 record."""
         super(Bed4, self).__post_init__()
+        if type(self.name) not in _STR_OR_NONE:
+            _convert_fields(self, name=_MAYBE_TEXT)
         _check_name(self.name)
 
 
@@ -427,6 +597,8 @@ class Bed5(SimpleBed, Named):
     def __post_init__(self) -> None:
         """Validate this BED5 record."""
         super(Bed5, self).__post_init__()
+        if not (type(self.name) in _STR_OR_NONE and type(self.score) in _INT_OR_NONE):
+            _convert_fields(self, name=_MAYBE_TEXT, score=_MAYBE_INT)
         _check_name(self.name)
         _check_score(self.score)
 
@@ -446,6 +618,12 @@ class Bed6(SimpleBed, Named, Stranded):
     def __post_init__(self) -> None:
         """Validate this BED6 record."""
         super(Bed6, self).__post_init__()
+        if not (
+            type(self.name) in _STR_OR_NONE
+            and type(self.score) in _INT_OR_NONE
+            and type(self.strand) in _STRAND_OR_NONE
+        ):
+            _convert_fields(self, name=_MAYBE_TEXT, score=_MAYBE_INT, strand=_STRAND)
         _check_name(self.name)
         _check_score(self.score)
 
@@ -468,6 +646,7 @@ class Bed9(SimpleBed, Named, Stranded):
     def __post_init__(self) -> None:
         """Validate this BED9 record."""
         super(Bed9, self).__post_init__()
+        _convert_thick_and_color(self)
         _check_name(self.name)
         _check_score(self.score)
         _check_thick(self.start, self.end, self.thick_start, self.thick_end)
@@ -497,33 +676,43 @@ class Bed12(SimpleBed, Named, Stranded):
     def __post_init__(self) -> None:
         """Validate this BED12 record."""
         super(Bed12, self).__post_init__()
+        _convert_thick_and_color(self)
+        count, sizes, starts = self.block_count, self.block_sizes, self.block_starts
+        if not (
+            type(count) in _INT_OR_NONE
+            and (sizes is None or _is_tuple_of_int(sizes))
+            and (starts is None or _is_tuple_of_int(starts))
+        ):
+            _convert_fields(
+                self,
+                block_count=_MAYBE_INT,
+                block_sizes=_MAYBE_INTS,
+                block_starts=_MAYBE_INTS,
+            )
+            count, sizes, starts = self.block_count, self.block_sizes, self.block_starts
         _check_name(self.name)
         _check_score(self.score)
         _check_thick(self.start, self.end, self.thick_start, self.thick_end)
-        if self.block_count is None:
-            if self.block_sizes is not None or self.block_starts is not None:
+        if count is None:
+            if sizes is not None or starts is not None:
                 raise ValueError("block_count, block_sizes, block_starts must all be set or unset!")
         else:
-            if self.block_sizes is None or self.block_starts is None:
+            if sizes is None or starts is None:
                 raise ValueError("block_count, block_sizes, block_starts must all be set or unset!")
-            if self.block_count <= 0:
+            if count <= 0:
                 raise ValueError("When set, block_count must be greater than or equal to 1!")
-            if self.block_count != len(self.block_sizes) or self.block_count != len(
-                self.block_starts
-            ):
+            if count != len(sizes) or count != len(starts):
                 raise ValueError("Length of block_sizes and block_starts must equal block_count!")
-            if self.block_starts[0] != 0:
+            if starts[0] != 0:
                 raise ValueError("block_starts must start with 0!")
-            if any(size <= 0 for size in self.block_sizes):
+            if min(sizes) <= 0:
                 raise ValueError("All sizes in block_size must be greater than or equal to one!")
-            if any(
+            if any([
                 start < previous + size
-                for previous, size, start in zip(
-                    self.block_starts, self.block_sizes, self.block_starts[1:], strict=False
-                )
-            ):
+                for previous, size, start in zip(starts, sizes, starts[1:], strict=False)
+            ]):
                 raise ValueError("Blocks must be in ascending order and must not overlap!")
-            if (self.start + self.block_starts[-1] + self.block_sizes[-1]) != self.end:
+            if (self.start + starts[-1] + sizes[-1]) != self.end:
                 raise ValueError("The last defined block's end must be equal to the BED end!")
 
     def thick_territory(self) -> "Territory":
@@ -554,12 +743,24 @@ class Bed3N(Bed3):
 
     extra: ExtraColumns = field(default=(), kw_only=True)
 
+    @override
+    def __post_init__(self) -> None:
+        """Validate this BED3+N record."""
+        super(Bed3N, self).__post_init__()
+        _convert_extra(self)
+
 
 @dataclass(slots=True, frozen=True)
 class Bed4N(Bed4):
     """A BED4+N record: a BED4 record followed by any number of extra columns, kept as text."""
 
     extra: ExtraColumns = field(default=(), kw_only=True)
+
+    @override
+    def __post_init__(self) -> None:
+        """Validate this BED4+N record."""
+        super(Bed4N, self).__post_init__()
+        _convert_extra(self)
 
 
 @dataclass(slots=True, frozen=True)
@@ -568,12 +769,24 @@ class Bed5N(Bed5):
 
     extra: ExtraColumns = field(default=(), kw_only=True)
 
+    @override
+    def __post_init__(self) -> None:
+        """Validate this BED5+N record."""
+        super(Bed5N, self).__post_init__()
+        _convert_extra(self)
+
 
 @dataclass(slots=True, frozen=True)
 class Bed6N(Bed6):
     """A BED6+N record: a BED6 record followed by any number of extra columns, kept as text."""
 
     extra: ExtraColumns = field(default=(), kw_only=True)
+
+    @override
+    def __post_init__(self) -> None:
+        """Validate this BED6+N record."""
+        super(Bed6N, self).__post_init__()
+        _convert_extra(self)
 
 
 @dataclass(slots=True, frozen=True)
@@ -582,12 +795,24 @@ class Bed9N(Bed9):
 
     extra: ExtraColumns = field(default=(), kw_only=True)
 
+    @override
+    def __post_init__(self) -> None:
+        """Validate this BED9+N record."""
+        super(Bed9N, self).__post_init__()
+        _convert_extra(self)
+
 
 @dataclass(slots=True, frozen=True)
 class Bed12N(Bed12):
     """A BED12+N record: a BED12 record followed by any number of extra columns, kept as text."""
 
     extra: ExtraColumns = field(default=(), kw_only=True)
+
+    @override
+    def __post_init__(self) -> None:
+        """Validate this BED12+N record."""
+        super(Bed12N, self).__post_init__()
+        _convert_extra(self)
 
 
 @dataclass(slots=True, frozen=True)
@@ -613,6 +838,13 @@ class NarrowPeak(Bed6):
     def __post_init__(self) -> None:
         """Validate this narrowPeak record."""
         super(NarrowPeak, self).__post_init__()
+        if not (
+            type(self.signal_value) is float
+            and type(self.p_value) is float
+            and type(self.q_value) is float
+            and type(self.peak) is int
+        ):
+            _convert_fields(self, signal_value=_FLOAT, p_value=_FLOAT, q_value=_FLOAT, peak=_INT)
         if self.peak != -1 and not 0 <= self.peak < self.end - self.start:
             raise ValueError("peak must be -1 or an offset within the feature!")
 
@@ -633,6 +865,17 @@ class BroadPeak(Bed6):
     q_value: float = field(kw_only=True)
     """The -log10 q-value of the region, or -1."""
 
+    @override
+    def __post_init__(self) -> None:
+        """Validate this broadPeak record."""
+        super(BroadPeak, self).__post_init__()
+        if not (
+            type(self.signal_value) is float
+            and type(self.p_value) is float
+            and type(self.q_value) is float
+        ):
+            _convert_fields(self, signal_value=_FLOAT, p_value=_FLOAT, q_value=_FLOAT)
+
 
 @dataclass(slots=True, frozen=True)
 class GappedPeak(Bed12):
@@ -650,6 +893,17 @@ class GappedPeak(Bed12):
     q_value: float = field(kw_only=True)
     """The -log10 q-value of the peak, or -1."""
 
+    @override
+    def __post_init__(self) -> None:
+        """Validate this gappedPeak record."""
+        super(GappedPeak, self).__post_init__()
+        if not (
+            type(self.signal_value) is float
+            and type(self.p_value) is float
+            and type(self.q_value) is float
+        ):
+            _convert_fields(self, signal_value=_FLOAT, p_value=_FLOAT, q_value=_FLOAT)
+
 
 @dataclass(slots=True, frozen=True)
 class BedGraph(SimpleBed):
@@ -659,6 +913,13 @@ class BedGraph(SimpleBed):
     start: int = field(kw_only=True)
     end: int = field(kw_only=True)
     value: float = field(kw_only=True)
+
+    @override
+    def __post_init__(self) -> None:
+        """Validate this bedGraph record."""
+        super(BedGraph, self).__post_init__()
+        if type(self.value) is not float:
+            _convert_fields(self, value=_FLOAT)
 
 
 @dataclass(slots=True, frozen=True)
@@ -675,6 +936,24 @@ class BedPE(PairBed, Named):
     score: int | None = field(kw_only=True)
     strand1: BedStrand | None = field(kw_only=True)
     strand2: BedStrand | None = field(kw_only=True)
+
+    @override
+    def __post_init__(self) -> None:
+        """Validate this BEDPE record."""
+        super(BedPE, self).__post_init__()
+        if not (
+            type(self.name) in _STR_OR_NONE
+            and type(self.score) in _INT_OR_NONE
+            and type(self.strand1) in _STRAND_OR_NONE
+            and type(self.strand2) in _STRAND_OR_NONE
+        ):
+            _convert_fields(
+                self,
+                name=_MAYBE_TEXT,
+                score=_MAYBE_INT,
+                strand1=_STRAND,
+                strand2=_STRAND,
+            )
 
     @property
     def _bed_score(self) -> int | None:

@@ -74,6 +74,7 @@ bed = Bed3("chr1", start=2, end=8)
 ```
 
 Records are checked against the BED spec when they are built.
+A strand or color given as its BED text, like `"+"`, is converted, and a value of any other wrong type, like text for a coordinate, is refused.
 BED has no quoting, so text is written and read as it is, and a value holding a tab is refused.
 A feature may start where it ends, as an insertion does.
 
