@@ -178,6 +178,23 @@ def test_an_index_path_is_written_atomically(tmp_path: Path) -> None:
         assert list(reader.query("chr2", 0, 1)) == ["chr2\t0\t2"]
 
 
+@pytest.mark.parametrize("atomic", [True, False])
+@pytest.mark.parametrize("linked", [True, False])
+def test_an_index_cannot_overwrite_its_own_file(linked: bool, atomic: bool, old: Path) -> None:
+    """Test that an index path that is the BED path, or a link to it, is refused."""
+    index_path = old
+    if linked:
+        index_path = old.parent / "link.tbi"
+        index_path.symlink_to(old)
+    before = contents(old.parent)
+    with pytest.raises(ValueError, match="Cannot write an index over the file"):
+        _ = BedWriter.from_path[Bed3](
+            old, atomic=atomic, index=IndexFormat.TBI, index_path=index_path
+        )
+
+    assert contents(old.parent) == before
+
+
 def test_a_refused_writer_leaves_no_files(tmp_path: Path) -> None:
     """Test that no temporary files are left behind if the writer cannot be created."""
 

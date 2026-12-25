@@ -166,6 +166,8 @@ class BedWriter(TsvWriter[BedType]):
             return plain
         if index is None and index_path is not None:
             raise ValueError(f"An index_path needs an index, but none was asked for: {index_path}")
+        if index_path is not None and Path(index_path).resolve() == path.resolve():
+            raise ValueError(f"Cannot write an index over the file it indexes: {index_path}")
         _ = cls(StringIO(), **options)
         columns = cls._index_columns() if index is not None else None
         staged = (
