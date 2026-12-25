@@ -83,7 +83,7 @@ class BedWriter(TsvWriter[BedType]):
 
     @SubscriptableClassmethod
     @classmethod
-    def from_path(  # pyright: ignore[reportIncompatibleVariableOverride]
+    def from_path(  # type: ignore[override]  # pyright: ignore[reportIncompatibleVariableOverride]
         cls,
         path: Path | str,
         /,
