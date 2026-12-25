@@ -14,7 +14,7 @@ from pybgzf import Columns
 from pybgzf import IndexFormat
 
 INDEX_SUFFIXES: dict[IndexFormat, str] = {IndexFormat.CSI: ".csi", IndexFormat.TBI: ".tbi"}
-"""What is added to the path of a BGZF file to find each kind of index of it."""
+"""The suffix each kind of index adds to the path of its BGZF file."""
 
 
 DESCRIPTORS: tuple[str, ...] = (
@@ -25,14 +25,14 @@ DESCRIPTORS: tuple[str, ...] = (
     "/proc/*/fd/*",
     "/proc/*/task/*/fd/*",
 )
-"""Paths reaching a file through an open descriptor, which only that descriptor may write."""
+"""Paths of open file descriptors, which can be written to but not replaced."""
 
 
 def is_replaceable(path: Path) -> bool:
-    """Return True if a path is a regular file, or nothing yet, rather than a pipe or device.
+    """Return True if another file can be moved over a path.
 
-    A path reaching one of the `DESCRIPTORS`, directly or through symbolic links, is not replaceable
-    even when the descriptor is of a regular file.
+    This is true of regular files and paths that do not exist yet. It is false for pipes, devices,
+    and links to an open descriptor like `/dev/stdout`, even if that is redirected to a file.
     """
     try:
         if not stat.S_ISREG(path.stat().st_mode):
@@ -50,7 +50,7 @@ def is_replaceable(path: Path) -> bool:
 
 @contextmanager
 def _reported_for(path: Path) -> Generator[None]:
-    """Report an error about a temporary file for the path it was to replace."""
+    """Raise any OSError with the path the user gave, not the path of the temporary file."""
     try:
         yield
     except OSError as error:
@@ -58,7 +58,7 @@ def _reported_for(path: Path) -> Generator[None]:
 
 
 class _StagedPath:
-    """A new, empty file beside a path, under a hidden name, which can take the path's place."""
+    """A hidden temporary file in the same directory as the file it will replace."""
 
     def __init__(self, given: Path) -> None:
         self._given: Path = given
@@ -75,24 +75,24 @@ class _StagedPath:
             self.path.touch(mode=0o666 if self._mode is None else 0o600, exist_ok=False)
 
     def copy_mode(self) -> None:
-        """Give the file the permissions of the file it replaces, if there is one."""
+        """Copy the permissions of the existing file, if there is one."""
         if self._mode is not None:
             self.path.chmod(self._mode)
 
     def back_up(self) -> None:
-        """Keep the file to be replaced under another name, where the file system has hard links."""
+        """Hard link the existing file to a backup, if the file system supports it."""
         if self._mode is not None:
             with suppress(OSError):
                 os.link(self._target, self._old)
 
     def move(self) -> None:
-        """Move the file into place."""
+        """Move the temporary file over its target."""
         with _reported_for(self._given):
             _ = self.path.replace(self._target)
         self._moved = True
 
     def restore(self) -> None:
-        """Put back what the path held, if the file was moved into place."""
+        """Undo the move, if there was one. An old file is only restored if it was backed up."""
         if not self._moved:
             self.forget()
         elif self._old.exists():
@@ -101,13 +101,13 @@ class _StagedPath:
             self._target.unlink()
 
     def forget(self) -> None:
-        """Remove the backup, if there is one and no other process holds it open."""
+        """Delete the backup, if there is one, ignoring any error."""
         with suppress(OSError):
             self._old.unlink()
 
 
 def _close_and_remove(handle: TextIO, paths: list[Path], pid: int) -> None:
-    """Close a handle and remove its files, unless in a forked child, whose parent owns them."""
+    """Close the handle and delete the files, but only in the process that created them."""
     if os.getpid() != pid:
         return
     try:
@@ -119,10 +119,10 @@ def _close_and_remove(handle: TextIO, paths: list[Path], pid: int) -> None:
 
 
 class StagedBgzf:
-    """A BGZF file, and any index of it, written beside their paths and moved there when kept.
+    """A BGZF file and optional index, written to temporary files and moved into place by `keep`.
 
-    The files are removed when discarded, or when this is collected or the program exits first.
-    A path that is a pipe or device cannot be replaced, so it is written in place.
+    If `keep` is never called, the temporary files are deleted by `discard`, by garbage collection,
+    or when the program exits. Pipes and devices cannot be replaced, so they are written directly.
     """
 
     def __init__(
@@ -162,7 +162,7 @@ class StagedBgzf:
             staged.copy_mode()
 
     def _stage(self, path: Path) -> Path:
-        """Return where to write a file until it is kept, which is its path if not replaceable."""
+        """Return a temporary file to write to, or the path itself if it cannot be replaced."""
         if not is_replaceable(path):
             return path
         staged = _StagedPath(path)
@@ -171,13 +171,14 @@ class StagedBgzf:
 
     @property
     def pending(self) -> bool:
-        """Whether the files are still to be kept or discarded."""
+        """Whether neither `keep` nor `discard` has finished yet."""
         return self._remove.alive
 
     def keep(self) -> None:
-        """Close the file and move it into place, and then its index, or neither after an error.
+        """Close the file, then move it and its index into place.
 
-        A file whose index could not be built was left unfinished, so it is removed instead.
+        After an indexing error, pybgzf closes quietly and deletes the index, so a missing index
+        means the file is incomplete. On any error the temporary files are deleted.
         """
         try:
             self.handle.close()
@@ -197,5 +198,5 @@ class StagedBgzf:
             staged.forget()
 
     def discard(self) -> None:
-        """Close and remove the file and its index, leaving their paths as they were."""
+        """Close the file and delete the temporary files."""
         _ = self._remove()

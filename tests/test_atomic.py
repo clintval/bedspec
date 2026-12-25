@@ -46,13 +46,13 @@ def write(path: Path, beds: list[Bed3], **options: Any) -> None:
 
 
 def contents(directory: Path) -> dict[str, bytes]:
-    """Return what every file in a directory holds, by name."""
+    """Return the bytes of each file in a directory, keyed by file name."""
     return {path.name: path.read_bytes() for path in directory.iterdir()}
 
 
 @pytest.fixture
 def old(tmp_path: Path) -> Path:
-    """A BGZF file with a tabix index, alone in its directory."""
+    """An indexed BGZF file in a directory with nothing else in it."""
     path = tmp_path / "test.bed.gz"
     write(path, OLD, index=IndexFormat.TBI)
     return path
@@ -63,7 +63,7 @@ def old(tmp_path: Path) -> Path:
 def test_atomic_bgzf_is_the_same_as_bgzf_written_in_place(
     index: IndexFormat | None, threads: int, tmp_path: Path
 ) -> None:
-    """Test that an atomic writer writes the files a writer in place does, and no others."""
+    """Test that atomic and regular writers produce identical files."""
     for name, atomic in [("in_place", False), ("atomic", True)]:
         (tmp_path / name).mkdir()
         path = tmp_path / name / "test.bed.gz"
@@ -74,7 +74,7 @@ def test_atomic_bgzf_is_the_same_as_bgzf_written_in_place(
 
 @pytest.mark.parametrize("name", ["test.bed", "test.bed.bz2", "test.bed.xz"])
 def test_other_paths_are_written_atomically(name: str, tmp_path: Path) -> None:
-    """Test that a path without a BGZF suffix is left alone until its writer is closed."""
+    """Test that plain, bzip2, and xz files are not replaced until the writer is closed."""
     path = tmp_path / name
     write(path, OLD)
     before = path.read_bytes()
@@ -87,7 +87,7 @@ def test_other_paths_are_written_atomically(name: str, tmp_path: Path) -> None:
 
 
 def test_the_file_and_its_index_are_left_alone_until_the_writer_is_closed(old: Path) -> None:
-    """Test that both paths keep what they held while hidden temporary files are written."""
+    """Test that records go to hidden temporary files until the writer is closed."""
     before = contents(old.parent)
     writer = BedWriter.from_path[Bed3](old, atomic=True, index=IndexFormat.TBI)
     writer.write_all(BEDS)
@@ -105,7 +105,7 @@ def test_the_file_and_its_index_are_left_alone_until_the_writer_is_closed(old: P
 
 
 def test_a_with_block_that_raises_leaves_the_file_and_its_index_as_they_were(old: Path) -> None:
-    """Test that an exception leaving a `with` block discards what was written."""
+    """Test that nothing is replaced if the `with` block raises."""
     before = contents(old.parent)
     with (
         pytest.raises(RunError),
@@ -118,7 +118,7 @@ def test_a_with_block_that_raises_leaves_the_file_and_its_index_as_they_were(old
 
 
 def test_a_discarded_writer_leaves_the_file_and_its_index_as_they_were(old: Path) -> None:
-    """Test that only the first of discard and close does anything."""
+    """Test that closing after a discard does nothing, and neither does discarding after a close."""
     before = contents(old.parent)
     writer = BedWriter.from_path[Bed3](old, atomic=True, index=IndexFormat.TBI)
     writer.write(BEDS[0])
@@ -133,7 +133,7 @@ def test_a_discarded_writer_leaves_the_file_and_its_index_as_they_were(old: Path
 
 
 def test_discarding_a_writer_in_place_closes_it_without_a_pending_header(tmp_path: Path) -> None:
-    """Test that a BGZF file that is not written atomically is kept as it is when discarded."""
+    """Test that discarding a regular writer closes the file without writing its header."""
     path = tmp_path / "test.bed.gz"
     writer = BedWriter.from_path[Bed3](path, header=True)
     writer.discard()
@@ -145,7 +145,7 @@ def test_discarding_a_writer_in_place_closes_it_without_a_pending_header(tmp_pat
 def test_a_file_that_could_not_be_indexed_is_not_moved_into_place(
     index: IndexFormat, suffix: str, tmp_path: Path
 ) -> None:
-    """Test that closing after an indexing error fails, since the file was left unfinished."""
+    """Test that closing raises after an indexing error, because the new file is incomplete."""
     path = tmp_path / "test.bed.gz"
     write(path, OLD, index=index)
     before = contents(tmp_path)
@@ -162,7 +162,7 @@ def test_a_file_that_could_not_be_indexed_is_not_moved_into_place(
 
 
 def test_an_index_path_is_written_atomically(tmp_path: Path) -> None:
-    """Test that an index written elsewhere is moved there when the writer is closed."""
+    """Test that an index in another directory is not replaced until the writer is closed."""
     path = tmp_path / "test.bed.gz"
     index_path = tmp_path / "indexes" / "test.tbi"
     index_path.parent.mkdir()
@@ -179,10 +179,10 @@ def test_an_index_path_is_written_atomically(tmp_path: Path) -> None:
 
 
 def test_a_refused_writer_leaves_no_files(tmp_path: Path) -> None:
-    """Test that nothing is left when the options, or the writer once opened, are refused."""
+    """Test that no temporary files are left behind if the writer cannot be created."""
 
     class Refusing(BedWriter[BedType]):
-        """A writer that refuses any handle that is not in memory."""
+        """A writer that raises for any handle that is not in memory."""
 
         @override
         def __init__(self, handle: TextIO, /, **options: Unpack[WriterOptions]) -> None:
@@ -202,7 +202,7 @@ def test_a_refused_writer_leaves_no_files(tmp_path: Path) -> None:
 def test_a_header_that_cannot_be_written_leaves_the_file_as_it_was(
     old: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test that a failure to write the pending header on close discards the file."""
+    """Test that nothing is replaced if the header cannot be written on close."""
     before = contents(old.parent)
     writer = BedWriter.from_path[Bed3](old, atomic=True, header=True)
 
@@ -219,7 +219,7 @@ def test_a_header_that_cannot_be_written_leaves_the_file_as_it_was(
 def test_a_failed_move_leaves_the_file_and_its_index_as_they_were(
     old: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test that an error moving the file into place is reported for its path."""
+    """Test that the error has the path the user gave, not the temporary one."""
     before = contents(old.parent)
 
     def refuse(_self: Path, _target: Path) -> Path:
@@ -237,7 +237,7 @@ def test_a_failed_move_leaves_the_file_and_its_index_as_they_were(
 def test_a_failed_move_of_the_index_leaves_the_file_as_it_was(
     replacing: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test that a file already moved into place is taken back when its index cannot be moved."""
+    """Test that the BED file is rolled back if its index cannot be moved."""
     path = tmp_path / "test.bed.gz"
     if replacing:
         write(path, OLD, index=IndexFormat.TBI)
@@ -260,7 +260,7 @@ def test_a_failed_move_of_the_index_leaves_the_file_as_it_was(
 def test_a_file_system_without_hard_links_is_written_to(
     old: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test that a file and its index are replaced where the old file cannot be linked to."""
+    """Test that atomic writes still work if the old file cannot be backed up."""
 
     def refuse(_source: Path, _target: Path) -> None:
         raise OSError(errno.ENOTSUP, "not supported")
@@ -276,7 +276,7 @@ def test_a_file_system_without_hard_links_is_written_to(
 def test_a_failed_move_without_hard_links_leaves_no_temporary_files(
     old: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test that the error is raised, and nothing else is left, when no backup could be made."""
+    """Test that a failed move still raises and cleans up if there is no backup."""
     replace = Path.replace
 
     def refuse_link(_source: Path, _target: Path) -> None:
@@ -297,7 +297,7 @@ def test_a_failed_move_without_hard_links_leaves_no_temporary_files(
 
 
 def test_a_missing_directory_is_reported_for_the_path(tmp_path: Path) -> None:
-    """Test that an error creating a temporary file is reported for the path it is to replace."""
+    """Test that the error has the path the user gave, not the temporary one, on opening."""
     path = tmp_path / "missing" / "test.bed.gz"
     with pytest.raises(FileNotFoundError) as error:
         _ = BedWriter.from_path[Bed3](path, atomic=True)
@@ -305,7 +305,7 @@ def test_a_missing_directory_is_reported_for_the_path(tmp_path: Path) -> None:
 
 
 def test_a_writer_never_closed_leaves_the_file_as_it_was(old: Path) -> None:
-    """Test that the temporary files are removed when a writer is collected."""
+    """Test that garbage collecting an open writer deletes its temporary files."""
     before = contents(old.parent)
     writer = BedWriter.from_path[Bed3](old, atomic=True, index=IndexFormat.TBI)
     writer.write(BEDS[0])
@@ -317,7 +317,7 @@ def test_a_writer_never_closed_leaves_the_file_as_it_was(old: Path) -> None:
 
 @POSIX
 def test_a_replaced_file_keeps_its_permissions(old: Path) -> None:
-    """Test that replaced files keep their modes, and new files have the mode of any new file."""
+    """Test that replaced files keep their permissions and new files get the default ones."""
     index = old.with_name(f"{old.name}.tbi")
     old.chmod(0o640)
     index.chmod(0o604)
@@ -333,7 +333,7 @@ def test_a_replaced_file_keeps_its_permissions(old: Path) -> None:
 
 @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="root may write any file")
 def test_a_read_only_file_is_refused(old: Path) -> None:
-    """Test that a file that could not be written in place is not replaced either."""
+    """Test that a read-only file is not replaced, even though a move would allow it."""
     old.chmod(0o440)
     before = contents(old.parent)
     with pytest.raises(PermissionError) as error:
@@ -345,7 +345,7 @@ def test_a_read_only_file_is_refused(old: Path) -> None:
 
 @POSIX
 def test_the_target_of_a_symbolic_link_is_replaced(tmp_path: Path) -> None:
-    """Test that a link is kept, with its index beside the link, as for a file in place."""
+    """Test that the link survives and that the index is written next to it."""
     target = tmp_path / "data" / "target.bed.gz"
     target.parent.mkdir()
     link = tmp_path / "link.bed.gz"
@@ -359,7 +359,7 @@ def test_the_target_of_a_symbolic_link_is_replaced(tmp_path: Path) -> None:
 
 
 def stream(fifo: Path) -> tuple[Thread, list[bytes]]:
-    """Make a FIFO, and read it on a thread into a list that is filled once the thread is done."""
+    """Create a FIFO and read it in a thread, which adds the bytes to the list when it finishes."""
     os.mkfifo(fifo)
     streamed: list[bytes] = []
     thread = Thread(target=lambda: streamed.append(fifo.read_bytes()), daemon=True)
@@ -370,7 +370,7 @@ def stream(fifo: Path) -> tuple[Thread, list[bytes]]:
 @POSIX
 @pytest.mark.parametrize("fails", [True, False])
 def test_a_fifo_is_written_in_place_and_its_index_atomically(fails: bool, tmp_path: Path) -> None:
-    """Test that an error leaves a FIFO without a pending header, and its index as it was."""
+    """Test that the index of a FIFO is only replaced if the `with` block succeeds."""
     fifo = tmp_path / "stream.bed.gz"
     index_path = tmp_path / "stream.tbi"
     _ = index_path.write_bytes(b"old")
@@ -392,7 +392,7 @@ def test_a_fifo_is_written_in_place_and_its_index_atomically(fails: bool, tmp_pa
 
 @POSIX
 def test_a_fifo_gets_no_pending_header_after_an_error(tmp_path: Path) -> None:
-    """Test that an atomic writer of a FIFO is discarded, not closed, when a `with` block raises."""
+    """Test that no header is written to a FIFO if the `with` block raises."""
     fifo = tmp_path / "stream.bed.gz"
     thread, streamed = stream(fifo)
     with pytest.raises(RunError), BedWriter.from_path[Bed3](fifo, atomic=True, header=True):
@@ -404,7 +404,7 @@ def test_a_fifo_gets_no_pending_header_after_an_error(tmp_path: Path) -> None:
 
 @POSIX
 def test_a_fifo_is_not_indexed_beside_itself(tmp_path: Path) -> None:
-    """Test that a FIFO still needs an index path, and that nothing is made without one."""
+    """Test that indexing a FIFO without an index path raises and creates no files."""
     fifo = tmp_path / "stream.bed.gz"
     os.mkfifo(fifo)
     read_end = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
@@ -418,7 +418,7 @@ def test_a_fifo_is_not_indexed_beside_itself(tmp_path: Path) -> None:
 
 @POSIX
 def test_an_index_path_that_is_a_fifo_is_written_in_place(tmp_path: Path) -> None:
-    """Test that a file is moved into place when its index is streamed."""
+    """Test that the BED file is still written atomically if its index goes to a FIFO."""
     path = tmp_path / "test.bed.gz"
     fifo = tmp_path / "index.tbi"
     thread, streamed = stream(fifo)
@@ -434,7 +434,7 @@ def test_an_index_path_that_is_a_fifo_is_written_in_place(tmp_path: Path) -> Non
 
 
 def run_script(body: str, path: Path, stdout: BinaryIO | None = None) -> int:
-    """Run a script that writes BED in a fresh interpreter, and return its exit code."""
+    """Run a script in a new Python process and return its exit code."""
     script = f"""
 import os
 import sys
@@ -451,7 +451,7 @@ path = sys.argv[1]
 
 @POSIX
 def test_a_symbolic_link_to_standard_output_is_written_in_place(tmp_path: Path) -> None:
-    """Test that standard output is written through its descriptor, even when it is a file."""
+    """Test that a link to `/dev/stdout` works when standard output is redirected to a file."""
     link = tmp_path / "out.bed.gz"
     link.symlink_to("/dev/stdout")
     captured = tmp_path / "captured"
@@ -471,7 +471,7 @@ def test_a_symbolic_link_to_standard_output_is_written_in_place(tmp_path: Path) 
 
 
 def test_a_program_that_exits_early_leaves_the_file_as_it_was(old: Path) -> None:
-    """Test that the temporary files of a writer never closed are removed as a program exits."""
+    """Test that exiting with a writer still open deletes its temporary files."""
     before = contents(old.parent)
     code = run_script(
         """
@@ -490,7 +490,7 @@ def test_a_program_that_exits_early_leaves_the_file_as_it_was(old: Path) -> None
 
 @POSIX
 def test_a_forked_child_that_raises_leaves_the_files_of_its_parent_alone(tmp_path: Path) -> None:
-    """Test that an error in a child neither writes to, moves, nor removes its parent's file."""
+    """Test that the parent can finish its file after a forked child raises."""
     path = tmp_path / "test.bed.gz"
     code = run_script(
         """
@@ -517,7 +517,7 @@ def test_a_forked_child_that_raises_leaves_the_files_of_its_parent_alone(tmp_pat
 
 @POSIX
 def test_a_forked_child_may_close_the_writer_of_its_parent(tmp_path: Path) -> None:
-    """Test that a file is moved into place by a child that writes it, and kept by its parent."""
+    """Test that a forked child can write and close the file, and the parent leaves it alone."""
     path = tmp_path / "test.bed.gz"
     code = run_script(
         """

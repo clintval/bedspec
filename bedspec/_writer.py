@@ -56,7 +56,7 @@ class BedWriter(TsvWriter[BedType]):
         traceback: TracebackType | None,
         /,
     ) -> bool | None:
-        """Close the writer, or discard an atomic one when the `with` block raises."""
+        """Close the writer, or discard it if it is atomic and the `with` block raised."""
         if exc_type is not None and self._staged_bgzf is not None:
             self.discard()
             return None
@@ -100,7 +100,7 @@ class BedWriter(TsvWriter[BedType]):
 
     @override
     def close(self) -> None:
-        """Close the writer, moving a file written with `atomic=True` into place."""
+        """Close the writer. If it is atomic, this moves its output into place."""
         staged = self._staged_bgzf
         if staged is None:
             super().close()
@@ -114,7 +114,7 @@ class BedWriter(TsvWriter[BedType]):
 
     @override
     def discard(self) -> None:
-        """Close the writer, removing a file written with `atomic=True`, unless already closed."""
+        """Close the writer. If it is atomic and still open, this deletes its output."""
         if self._staged_bgzf is None:
             super().discard()
         else:
@@ -144,12 +144,11 @@ class BedWriter(TsvWriter[BedType]):
 
         Args:
             path: the path to the file to write BED to.
-            atomic: whether to write a temporary file beside the path, and one beside any index,
-                and move them into place when the writer is closed, so neither path ever holds a
-                partial file. Leaving a `with` block by an exception, or calling `discard`, removes
-                them instead, as does an index that cannot be built, which raises on close. The
-                index is moved right after the file. Pipes and devices, which cannot be replaced,
-                are written in place.
+            atomic: whether to write to temporary files and move them into place on close, first
+                the BED file and then its index, so that nobody reads a partial file. The temporary
+                files are deleted if the `with` block raises or `discard` is called. They are also
+                deleted if a record could not be indexed, and then `close` raises an error. Pipes
+                and devices cannot be replaced, so they are written directly.
             index: the kind of index to write beside a BGZF file, or None to write none.
             index_path: where to write the index, instead of beside the file; required when the
                 file is not a regular file, such as a FIFO.
