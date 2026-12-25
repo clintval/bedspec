@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
     "pybgzf >=0.2.0,<0.3",
     "superintervals >=1.0.3,<2",
-    "typeline >=3.3.0,<4",
+    "typeline >=3.3.1,<4",
     "typing-extensions >=4.12",
 ]
 classifiers = [
@@ -149,7 +149,6 @@ doctest_optionflags = [
 [tool.mypy]
 files                       = ["bedspec/", "tests/", "conftest.py"]
 mypy_path                   = "typings"
-explicit_package_bases      = true
 strict_optional             = true
 strict_equality             = true
 check_untyped_defs          = true
@@ -168,11 +167,6 @@ enable_error_code           = [
     "ignore-without-code",
     "possibly-undefined",
 ]
-
-[[tool.mypy.overrides]]
-# From mypy 2.5, `from_path[Record]` of typeline is inferred as Any; basedpyright still checks it.
-module                 = ["tests.*"]
-disallow_untyped_calls = false
 
 [tool.pyright]
 include = ["bedspec/", "tests/", "conftest.py"]
