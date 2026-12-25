@@ -149,6 +149,7 @@ doctest_optionflags = [
 [tool.mypy]
 files                       = ["bedspec/", "tests/", "conftest.py"]
 mypy_path                   = "typings"
+explicit_package_bases      = true
 strict_optional             = true
 strict_equality             = true
 check_untyped_defs          = true
@@ -167,6 +168,11 @@ enable_error_code           = [
     "ignore-without-code",
     "possibly-undefined",
 ]
+
+[[tool.mypy.overrides]]
+# From mypy 2.5, `from_path[Record]` of typeline is inferred as Any; basedpyright still checks it.
+module                 = ["tests.*"]
+disallow_untyped_calls = false
 
 [tool.pyright]
 include = ["bedspec/", "tests/", "conftest.py"]
