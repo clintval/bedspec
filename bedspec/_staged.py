@@ -139,7 +139,7 @@ class StagedBgzf:
         self._index_path: Path | None = None
         try:
             file = self._stage(path)
-            if index is not None and index_path is None and file != path:
+            if index is not None and index_path is None and (file != path or path.is_file()):
                 index_path = f"{path}{INDEX_SUFFIXES[index]}"
             if index_path is not None:
                 self._index_path = self._stage(Path(index_path))
@@ -178,7 +178,8 @@ class StagedBgzf:
         """Close the file, then move it and its index into place.
 
         After an indexing error, pybgzf closes quietly and deletes the index, so a missing index
-        means the file is incomplete. On any error the temporary files are deleted.
+        means the file is incomplete. On any error the temporary files are deleted, and the old file
+        is put back if it was already replaced.
         """
         try:
             self.handle.close()
@@ -189,7 +190,8 @@ class StagedBgzf:
             for staged in self._staged:
                 staged.move()
         except BaseException:
-            self.discard()
+            with suppress(OSError):
+                self.discard()
             for staged in self._staged:
                 staged.restore()
             raise

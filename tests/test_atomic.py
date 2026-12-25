@@ -257,6 +257,28 @@ def test_a_failed_move_of_the_index_leaves_the_file_as_it_was(
     assert contents(tmp_path) == before
 
 
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="root may write any file")
+def test_a_file_is_rolled_back_even_if_the_new_index_cannot_be_deleted(old: Path) -> None:
+    """Test that the BED file is rolled back if the directory of its index becomes read-only."""
+    index_path = old.parent / "indexes" / "test.tbi"
+    index_path.parent.mkdir()
+    before = old.read_bytes()
+    writer = BedWriter.from_path[Bed3](
+        old, atomic=True, index=IndexFormat.TBI, index_path=index_path
+    )
+    writer.write_all(BEDS)
+    index_path.parent.chmod(0o555)
+    try:
+        with pytest.raises(PermissionError) as error:
+            writer.close()
+    finally:
+        index_path.parent.chmod(0o755)
+
+    assert error.value.filename == str(index_path)
+    assert old.read_bytes() == before
+    assert not index_path.exists()
+
+
 def test_a_file_system_without_hard_links_is_written_to(
     old: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -470,6 +492,33 @@ def test_a_symbolic_link_to_standard_output_is_written_in_place(tmp_path: Path) 
     assert gzip.decompress(captured.read_bytes()) == b"chr1\t1\t5\n"
 
 
+@POSIX
+@pytest.mark.parametrize("fails", [True, False])
+def test_the_index_beside_a_link_to_standard_output_is_atomic(fails: bool, tmp_path: Path) -> None:
+    """Test that the index is only replaced on success, though the BED file is written directly."""
+    link = tmp_path / "out.bed.gz"
+    link.symlink_to("/dev/stdout")
+    index_path = tmp_path / "out.bed.gz.tbi"
+    _ = index_path.write_bytes(b"old")
+    with (tmp_path / "captured").open("wb") as stdout:
+        code = run_script(
+            f"""
+            from pybgzf import IndexFormat
+
+            with BedWriter.from_path[Bed3](path, atomic=True, index=IndexFormat.TBI) as writer:
+                writer.write(Bed3("chr1", start=1, end=5))
+                if {fails}:
+                    sys.exit(3)
+            """,
+            link,
+            stdout=stdout,
+        )
+
+    assert code == (3 if fails else 0)
+    assert (index_path.read_bytes() == b"old") == fails
+    assert {p.name for p in tmp_path.iterdir()} == {link.name, index_path.name, "captured"}
+
+
 def test_a_program_that_exits_early_leaves_the_file_as_it_was(old: Path) -> None:
     """Test that exiting with a writer still open deletes its temporary files."""
     before = contents(old.parent)
@@ -528,7 +577,7 @@ def test_a_forked_child_may_close_the_writer_of_its_parent(tmp_path: Path) -> No
             writer.close()
             os._exit(0)
         _, status = os.waitpid(child, 0)
-        sys.exit(status)
+        sys.exit(os.waitstatus_to_exitcode(status))
         """,
         path,
     )
