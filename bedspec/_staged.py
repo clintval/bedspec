@@ -17,9 +17,35 @@ INDEX_SUFFIXES: dict[IndexFormat, str] = {IndexFormat.CSI: ".csi", IndexFormat.T
 """What is added to the path of a BGZF file to find each kind of index of it."""
 
 
+DESCRIPTORS: tuple[str, ...] = (
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/fd/*",
+    "/proc/*/fd/*",
+    "/proc/*/task/*/fd/*",
+)
+"""Paths reaching a file through an open descriptor, which only that descriptor may write."""
+
+
 def is_replaceable(path: Path) -> bool:
-    """Return True if a path is a regular file, or nothing yet, rather than a pipe or device."""
-    return path.is_file() or not path.exists()
+    """Return True if a path is a regular file, or nothing yet, rather than a pipe or device.
+
+    A path reaching one of the `DESCRIPTORS`, directly or through symbolic links, is not replaceable
+    even when the descriptor is of a regular file.
+    """
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return False
+    except FileNotFoundError:
+        return True
+    while True:
+        path = path.parent.resolve() / path.name
+        if any(path.match(pattern) for pattern in DESCRIPTORS):
+            return False
+        if not path.is_symlink():
+            return True
+        path = path.parent / path.readlink()
 
 
 @contextmanager
@@ -75,8 +101,9 @@ class _StagedPath:
             self._target.unlink()
 
     def forget(self) -> None:
-        """Remove the file that was replaced."""
-        self._old.unlink(missing_ok=True)
+        """Remove the backup, if there is one and no other process holds it open."""
+        with suppress(OSError):
+            self._old.unlink()
 
 
 def _close_and_remove(handle: TextIO, paths: list[Path], pid: int) -> None:
@@ -95,8 +122,7 @@ class StagedBgzf:
     """A BGZF file, and any index of it, written beside their paths and moved there when kept.
 
     The files are removed when discarded, or when this is collected or the program exits first.
-    An index path that is a pipe or device cannot be replaced, so it is written in place.
-    A forked child inherits this, but only the process that made the files keeps or removes them.
+    A path that is a pipe or device cannot be replaced, so it is written in place.
     """
 
     def __init__(
@@ -109,14 +135,14 @@ class StagedBgzf:
         threads: int,
     ) -> None:
         self._given: Path = path
-        self._pid: int = os.getpid()
         self._staged: list[_StagedPath] = []
         self._index_path: Path | None = None
         try:
             file = self._stage(path)
-            if index is not None:
-                given = Path(f"{path}{INDEX_SUFFIXES[index]}" if index_path is None else index_path)
-                self._index_path = self._stage(given) if is_replaceable(given) else given
+            if index is not None and index_path is None and file != path:
+                index_path = f"{path}{INDEX_SUFFIXES[index]}"
+            if index_path is not None:
+                self._index_path = self._stage(Path(index_path))
             self.handle: TextIO = pybgzf.writer(
                 file,
                 columns=columns,
@@ -130,21 +156,23 @@ class StagedBgzf:
                 staged.path.unlink(missing_ok=True)
             raise
         self._remove: weakref.finalize[[TextIO, list[Path], int], StagedBgzf] = weakref.finalize(
-            self, _close_and_remove, self.handle, [s.path for s in self._staged], self._pid
+            self, _close_and_remove, self.handle, [s.path for s in self._staged], os.getpid()
         )
         for staged in self._staged:
             staged.copy_mode()
 
     def _stage(self, path: Path) -> Path:
-        """Create a file to take the place of a path, and return where it is until then."""
+        """Return where to write a file until it is kept, which is its path if not replaceable."""
+        if not is_replaceable(path):
+            return path
         staged = _StagedPath(path)
         self._staged.append(staged)
         return staged.path
 
     @property
     def pending(self) -> bool:
-        """Whether the files are still to be kept or discarded, by the process that made them."""
-        return self._remove.alive and os.getpid() == self._pid
+        """Whether the files are still to be kept or discarded."""
+        return self._remove.alive
 
     def keep(self) -> None:
         """Close the file and move it into place, and then its index, or neither after an error.

@@ -24,7 +24,6 @@ from bedspec._bedspec import PointBed
 from bedspec._bedspec import SimpleBed
 from bedspec._codecs import BED_CODECS
 from bedspec._staged import StagedBgzf
-from bedspec._staged import is_replaceable
 
 BED_COMMENT_PREFIXES: tuple[str, ...] = ("#", *sorted(COMMENT_PREFIXES - {"#"}))
 """The BED comment prefixes, with the one added to comment lines that have none first."""
@@ -47,7 +46,6 @@ class BedWriter(TsvWriter[BedType]):
         _ = options.setdefault("quoting", False)
         super().__init__(handle, **options)
         self._indexed: bool = False
-        self._atomic_bgzf: bool = False
         self._staged_bgzf: StagedBgzf | None = None
 
     @override
@@ -59,7 +57,7 @@ class BedWriter(TsvWriter[BedType]):
         /,
     ) -> bool | None:
         """Close the writer, or discard an atomic one when the `with` block raises."""
-        if exc_type is not None and self._atomic_bgzf:
+        if exc_type is not None and self._staged_bgzf is not None:
             self.discard()
             return None
         return super().__exit__(exc_type, exc_value, traceback)
@@ -149,8 +147,9 @@ class BedWriter(TsvWriter[BedType]):
             atomic: whether to write a temporary file beside the path, and one beside any index,
                 and move them into place when the writer is closed, so neither path ever holds a
                 partial file. Leaving a `with` block by an exception, or calling `discard`, removes
-                them instead. The index is moved right after the file. Pipes and devices, which
-                cannot be replaced, are written in place.
+                them instead, as does an index that cannot be built, which raises on close. The
+                index is moved right after the file. Pipes and devices, which cannot be replaced,
+                are written in place.
             index: the kind of index to write beside a BGZF file, or None to write none.
             index_path: where to write the index, instead of beside the file; required when the
                 file is not a regular file, such as a FIFO.
@@ -172,7 +171,7 @@ class BedWriter(TsvWriter[BedType]):
         columns = cls._index_columns() if index is not None else None
         staged = (
             StagedBgzf(path, columns=columns, index=index, index_path=index_path, threads=threads)
-            if atomic and is_replaceable(path)
+            if atomic
             else None
         )
         handle = (
@@ -196,7 +195,6 @@ class BedWriter(TsvWriter[BedType]):
                 staged.discard()
             raise
         writer._indexed = index is not None
-        writer._atomic_bgzf = atomic
         writer._staged_bgzf = staged
         return writer
 

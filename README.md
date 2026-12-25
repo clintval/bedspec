@@ -129,6 +129,9 @@ assert beds == [Bed3("chr1", start=2, end=8), Bed3("chr1", start=6, end=9)]
 ```
 
 With `atomic=True`, the file and its index are written to hidden temporary files and moved into place when the writer is closed, so neither path ever holds a partial file.
+Pipes and devices are written in place.
+If a record cannot be indexed, closing the writer raises an error and moves nothing.
+Only one writer should write a path at a time, and a forked child that does not use the writer should leave with `os._exit`, as with any buffered file.
 If the `with` block raises, both paths are left as they were:
 
 ```python
