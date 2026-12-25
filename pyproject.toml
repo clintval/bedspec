@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
     "pybgzf >=0.2.0,<0.3",
     "superintervals >=1.0.3,<2",
-    "typeline >=2.4.2,<4",
+    "typeline >=3.3.0,<4",
     "typing-extensions >=4.12",
 ]
 classifiers = [

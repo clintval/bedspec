@@ -128,6 +128,22 @@ with BedReader.from_path[Bed3](f"{temp_file.name}.gz") as reader:
 assert beds == [Bed3("chr1", start=2, end=8), Bed3("chr1", start=6, end=9)]
 ```
 
+With `atomic=True`, the file and its index are written to hidden temporary files and moved into place when the writer is closed, so neither path ever holds a partial file.
+If the `with` block raises, both paths are left as they were:
+
+```python
+from contextlib import suppress
+
+with (
+    suppress(RuntimeError),
+    BedWriter.from_path[Bed3](f"{temp_file.name}.gz", atomic=True, index=IndexFormat.TBI) as writer,
+):
+    writer.write(Bed3("chr1", start=0, end=1))
+    raise RuntimeError("the run failed partway")
+
+assert list(BedReader.from_path[Bed3](f"{temp_file.name}.gz")) == beds
+```
+
 Query an indexed file on disk with the same operations as the [overlap detector](#overlap-detection):
 
 ```python
