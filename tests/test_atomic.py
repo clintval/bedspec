@@ -221,6 +221,46 @@ def test_a_failed_move_leaves_the_file_and_its_index_as_they_were(
     assert contents(old.parent) == before
 
 
+@pytest.mark.parametrize("replacing", [True, False])
+def test_a_failed_move_of_the_index_leaves_the_file_as_it_was(
+    replacing: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that a file already moved into place is taken back when its index cannot be moved."""
+    path = tmp_path / "test.bed.gz"
+    if replacing:
+        write(path, OLD, index=IndexFormat.TBI)
+    before = contents(tmp_path)
+    replace = Path.replace
+
+    def refuse(self: Path, target: Path) -> Path:
+        if target.suffix == ".tbi":
+            raise PermissionError(errno.EACCES, "in use")
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", refuse)
+    with pytest.raises(PermissionError) as error:
+        write(path, BEDS, atomic=True, index=IndexFormat.TBI)
+
+    assert error.value.filename == f"{path}.tbi"
+    assert contents(tmp_path) == before
+
+
+def test_a_file_system_without_hard_links_is_written_to(
+    old: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that a file and its index are replaced where the old file cannot be linked to."""
+
+    def refuse(_source: Path, _target: Path) -> None:
+        raise OSError(errno.ENOTSUP, "not supported")
+
+    monkeypatch.setattr(os, "link", refuse)
+    names = contents(old.parent).keys()
+    write(old, BEDS, atomic=True, index=IndexFormat.TBI)
+
+    assert contents(old.parent).keys() == names
+    assert list(BedReader.from_path[Bed3](old)) == BEDS
+
+
 def test_a_missing_directory_is_reported_for_the_path(tmp_path: Path) -> None:
     """Test that an error creating a temporary file is reported for the path it is to replace."""
     path = tmp_path / "missing" / "test.bed.gz"
@@ -304,26 +344,32 @@ def test_a_fifo_is_written_in_place(tmp_path: Path) -> None:
 
 
 @POSIX
-def test_a_forked_child_leaves_the_temporary_files_of_its_parent(tmp_path: Path) -> None:
-    """Test that a forked child exiting normally does not remove what its parent is writing."""
+@pytest.mark.parametrize("leave", ["pass", "raise RuntimeError"])
+def test_a_forked_child_leaves_the_files_of_its_parent_alone(leave: str, tmp_path: Path) -> None:
+    """Test that a child leaving an inherited `with` block neither writes nor moves the file."""
     path = tmp_path / "test.bed.gz"
-    script = textwrap.dedent("""
+    script = textwrap.dedent(f"""
         import os
         import sys
 
         from bedspec import Bed3
         from bedspec import BedWriter
 
-        writer = BedWriter.from_path[Bed3](sys.argv[1], atomic=True)
-        child = os.fork()
-        if child == 0:
-            sys.exit(0)
-        _, status = os.waitpid(child, 0)
-        assert status == 0
-        writer.write(Bed3("chr1", start=1, end=5))
-        writer.close()
+        child = None
+        try:
+            with BedWriter.from_path[Bed3](sys.argv[1], atomic=True) as writer:
+                writer.write(Bed3("chr1", start=1, end=5))
+                child = os.fork()
+                if child == 0:
+                    {leave}
+                else:
+                    _ = os.waitpid(child, 0)
+                    writer.write(Bed3("chr1", start=3, end=9))
+        finally:
+            if child == 0:
+                os._exit(0)
     """)
     _ = subprocess.run([sys.executable, "-c", script, str(path)], check=True, timeout=60)
 
     assert [p.name for p in tmp_path.iterdir()] == [path.name]
-    assert list(BedReader.from_path[Bed3](path)) == BEDS[:1]
+    assert list(BedReader.from_path[Bed3](path)) == BEDS[:2]

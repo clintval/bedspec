@@ -103,23 +103,24 @@ class BedWriter(TsvWriter[BedType]):
     @override
     def close(self) -> None:
         """Close the writer, moving a file written with `atomic=True` into place."""
-        staged, self._staged_bgzf = self._staged_bgzf, None
-        try:
+        staged = self._staged_bgzf
+        if staged is None:
             super().close()
-        except BaseException:
-            if staged is not None:
+        elif staged.pending:
+            try:
+                super().close()
+            except BaseException:
                 staged.discard()
-            raise
-        if staged is not None:
+                raise
             staged.keep()
 
     @override
     def discard(self) -> None:
         """Close the writer, removing a file written with `atomic=True`, unless already closed."""
-        staged, self._staged_bgzf = self._staged_bgzf, None
-        if staged is not None:
-            staged.discard()
-        super().discard()
+        if self._staged_bgzf is None:
+            super().discard()
+        else:
+            self._staged_bgzf.discard()
 
     @SubscriptableClassmethod
     @classmethod

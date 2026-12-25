@@ -43,6 +43,8 @@ class _StagedPath:
                 raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(given))
             self._mode = stat.S_IMODE(self._target.stat().st_mode)
         self.path: Path = self._target.with_name(f".{self._target.name}.{token_hex(4)}.tmp")
+        self._old: Path = self.path.with_suffix(".old")
+        self._moved: bool = False
         with _reported_for(given):
             self.path.touch(mode=0o666 if self._mode is None else 0o600, exist_ok=False)
 
@@ -51,10 +53,30 @@ class _StagedPath:
         if self._mode is not None:
             self.path.chmod(self._mode)
 
+    def back_up(self) -> None:
+        """Keep the file to be replaced under another name, where the file system has hard links."""
+        if self._mode is not None:
+            with suppress(OSError):
+                os.link(self._target, self._old)
+
     def move(self) -> None:
         """Move the file into place."""
         with _reported_for(self._given):
             _ = self.path.replace(self._target)
+        self._moved = True
+
+    def restore(self) -> None:
+        """Put back what the path held, if the file was moved into place."""
+        if not self._moved:
+            self.forget()
+        elif self._old.exists():
+            _ = self._old.replace(self._target)
+        elif self._mode is None:
+            self._target.unlink()
+
+    def forget(self) -> None:
+        """Remove the file that was replaced."""
+        self._old.unlink(missing_ok=True)
 
 
 def _close_and_remove(handle: TextIO, paths: list[Path], pid: int) -> None:
@@ -74,6 +96,7 @@ class StagedBgzf:
 
     The files are removed when discarded, or when this is collected or the program exits first.
     An index path that is a pipe or device cannot be replaced, so it is written in place.
+    A forked child inherits this, but only the process that made the files keeps or removes them.
     """
 
     def __init__(
@@ -86,6 +109,7 @@ class StagedBgzf:
         threads: int,
     ) -> None:
         self._given: Path = path
+        self._pid: int = os.getpid()
         self._staged: list[_StagedPath] = []
         self._index_path: Path | None = None
         try:
@@ -106,7 +130,7 @@ class StagedBgzf:
                 staged.path.unlink(missing_ok=True)
             raise
         self._remove: weakref.finalize[[TextIO, list[Path], int], StagedBgzf] = weakref.finalize(
-            self, _close_and_remove, self.handle, [s.path for s in self._staged], os.getpid()
+            self, _close_and_remove, self.handle, [s.path for s in self._staged], self._pid
         )
         for staged in self._staged:
             staged.copy_mode()
@@ -117,8 +141,13 @@ class StagedBgzf:
         self._staged.append(staged)
         return staged.path
 
+    @property
+    def pending(self) -> bool:
+        """Whether the files are still to be kept or discarded, by the process that made them."""
+        return self._remove.alive and os.getpid() == self._pid
+
     def keep(self) -> None:
-        """Close the file and move it into place, and then its index.
+        """Close the file and move it into place, and then its index, or neither after an error.
 
         A file whose index could not be built was left unfinished, so it is removed instead.
         """
@@ -126,12 +155,18 @@ class StagedBgzf:
             self.handle.close()
             if self._index_path is not None and not self._index_path.exists():
                 raise ValueError(f"Could not index the file, so it was not written: {self._given}")
+            if len(self._staged) > 1:
+                self._staged[0].back_up()
             for staged in self._staged:
                 staged.move()
         except BaseException:
             self.discard()
+            for staged in self._staged:
+                staged.restore()
             raise
         _ = self._remove.detach()
+        for staged in self._staged:
+            staged.forget()
 
     def discard(self) -> None:
         """Close and remove the file and its index, leaving their paths as they were."""
