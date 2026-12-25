@@ -2,6 +2,7 @@ import warnings
 from inspect import unwrap
 from io import StringIO
 from pathlib import Path
+from types import TracebackType
 from typing import TextIO
 
 import pybgzf
@@ -22,6 +23,7 @@ from bedspec._bedspec import BedType
 from bedspec._bedspec import PointBed
 from bedspec._bedspec import SimpleBed
 from bedspec._codecs import BED_CODECS
+from bedspec._staged import StagedBgzf
 
 BED_COMMENT_PREFIXES: tuple[str, ...] = ("#", *sorted(COMMENT_PREFIXES - {"#"}))
 """The BED comment prefixes, with the one added to comment lines that have none first."""
@@ -44,6 +46,21 @@ class BedWriter(TsvWriter[BedType]):
         _ = options.setdefault("quoting", False)
         super().__init__(handle, **options)
         self._indexed: bool = False
+        self._staged_bgzf: StagedBgzf | None = None
+
+    @override
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> bool | None:
+        """Close the writer, or discard it if it is atomic and the `with` block raised."""
+        if exc_type is not None and self._staged_bgzf is not None:
+            self.discard()
+            return None
+        return super().__exit__(exc_type, exc_value, traceback)
 
     @override
     def write(self, record: BedType) -> None:
@@ -81,13 +98,36 @@ class BedWriter(TsvWriter[BedType]):
                     )
         super().write_comment(comment)
 
+    @override
+    def close(self) -> None:
+        """Close the writer. If it is atomic, this moves its output into place."""
+        staged = self._staged_bgzf
+        if staged is None:
+            super().close()
+        elif staged.pending:
+            try:
+                super().close()
+            except BaseException:
+                staged.discard()
+                raise
+            staged.keep()
+
+    @override
+    def discard(self) -> None:
+        """Close the writer. If it is atomic and still open, this deletes its output."""
+        if self._staged_bgzf is None:
+            super().discard()
+        else:
+            self._staged_bgzf.discard()
+
     @SubscriptableClassmethod
     @classmethod
-    def from_path(  # type: ignore[override]  # pyright: ignore[reportIncompatibleVariableOverride]
+    def from_path(  # pyright: ignore[reportIncompatibleVariableOverride]
         cls,
         path: Path | str,
         /,
         *,
+        atomic: bool = False,
         index: IndexFormat | None = None,
         index_path: Path | str | None = None,
         threads: int = 1,
@@ -104,6 +144,11 @@ class BedWriter(TsvWriter[BedType]):
 
         Args:
             path: the path to the file to write BED to.
+            atomic: whether to write to temporary files and move them into place on close, first
+                the BED file and then its index, so that nobody reads a partial file. The temporary
+                files are deleted if the `with` block raises or `discard` is called. They are also
+                deleted if a record could not be indexed, and then `close` raises an error. Pipes
+                and devices cannot be replaced, so they are written directly.
             index: the kind of index to write beside a BGZF file, or None to write none.
             index_path: where to write the index, instead of beside the file; required when the
                 file is not a regular file, such as a FIFO.
@@ -117,21 +162,41 @@ class BedWriter(TsvWriter[BedType]):
                     "An index and threads need a BGZF path ending in .gz, .bgz, or .bgzf,"
                     + f" not: {path}"
                 )
-            plain: Self = unwrap(super().from_path)(cls, path, **options)
+            plain: Self = unwrap(super().from_path)(cls, path, atomic=atomic, **options)
             return plain
         if index is None and index_path is not None:
             raise ValueError(f"An index_path needs an index, but none was asked for: {index_path}")
+        if index_path is not None and Path(index_path).resolve() == path.resolve():
+            raise ValueError(f"Cannot write an index over the file it indexes: {index_path}")
         _ = cls(StringIO(), **options)
         columns = cls._index_columns() if index is not None else None
-        handle = pybgzf.writer(
-            path, columns=columns, index=index, index_path=index_path, newline="", threads=threads
+        staged = (
+            StagedBgzf(path, columns=columns, index=index, index_path=index_path, threads=threads)
+            if atomic
+            else None
+        )
+        handle = (
+            pybgzf.writer(
+                path,
+                columns=columns,
+                index=index,
+                index_path=index_path,
+                newline="",
+                threads=threads,
+            )
+            if staged is None
+            else staged.handle
         )
         try:
             writer = cls(handle, **options)
         except BaseException:
-            handle.close()
+            if staged is None:
+                handle.close()
+            else:
+                staged.discard()
             raise
         writer._indexed = index is not None
+        writer._staged_bgzf = staged
         return writer
 
     @classmethod

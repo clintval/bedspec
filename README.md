@@ -128,6 +128,27 @@ with BedReader.from_path[Bed3](f"{temp_file.name}.gz") as reader:
 assert beds == [Bed3("chr1", start=2, end=8), Bed3("chr1", start=6, end=9)]
 ```
 
+Use `atomic=True` to write to temporary files, which are moved into place when the writer closes.
+Nobody reads a partial file that way, and if the `with` block raises, you still have the old file and index:
+
+```python
+from contextlib import suppress
+
+with (
+    suppress(RuntimeError),
+    BedWriter.from_path[Bed3](f"{temp_file.name}.gz", atomic=True, index=IndexFormat.TBI) as writer,
+):
+    writer.write(Bed3("chr1", start=0, end=1))
+    raise RuntimeError("the run failed partway")
+
+assert list(BedReader.from_path[Bed3](f"{temp_file.name}.gz")) == beds
+```
+
+You also keep the old files if a record can't be indexed, in which case closing the writer raises an error.
+Pipes and devices can't be replaced, so they are written directly.
+Avoid having two writers open on the same path.
+If you fork while a writer is open and the child doesn't use it, end the child with `os._exit`, or it may write buffered records a second time.
+
 Query an indexed file on disk with the same operations as the [overlap detector](#overlap-detection):
 
 ```python
