@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -735,3 +737,16 @@ def test_queries_agree_with_checking_every_span_of_random_features() -> None:
                         result = getattr(detector, method)(query, stranded=stranded)
                         assert Counter(map(id, result)) == Counter(map(id, features))
                     assert detector.overlaps(query, stranded=stranded) is bool(found["overlapping"])
+
+
+def test_only_building_a_tree_imports_superintervals() -> None:
+    """Test that importing the detectors leaves out superintervals, which turns the GIL back on."""
+    code = """
+import sys
+from bedspec import Bed3
+from bedspec.overlap import TabixDetector, TreeDetector
+assert "superintervals" not in sys.modules
+_ = TreeDetector[Bed3]([Bed3("chr1", start=1, end=2)])
+assert "superintervals" in sys.modules
+"""
+    _ = subprocess.run([sys.executable, "-c", code], check=True)
