@@ -6,12 +6,12 @@ from collections.abc import Iterable
 from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field
+from typing import TYPE_CHECKING
 from typing import Any
 from typing import Generic
 from typing import TypeAlias
 from typing import TypeVar
 
-from superintervals import IntervalMap
 from typing_extensions import override
 
 from bedspec._bedspec import _REGISTRY  # pyright: ignore[reportPrivateUsage]
@@ -27,6 +27,9 @@ from bedspec._bedspec import _registered_for  # pyright: ignore[reportPrivateUsa
 from bedspec._bedspec import _registered_spans  # pyright: ignore[reportPrivateUsage]
 from bedspec._bedspec import _spans  # pyright: ignore[reportPrivateUsage]
 
+if TYPE_CHECKING:
+    from superintervals import IntervalMap
+
 FeatureType = TypeVar("FeatureType", bound=Locatable)
 """Type variable for features stored within the overlap detector."""
 
@@ -36,7 +39,7 @@ HitType = TypeVar("HitType")
 Refname: TypeAlias = str
 """A type alias for a reference sequence name string."""
 
-IntervalTree: TypeAlias = IntervalMap
+IntervalTree: TypeAlias = "IntervalMap"
 """A type alias for the untyped interval map."""
 
 SpanTest: TypeAlias = Callable[[int, int, ReferenceSpan], bool]
@@ -233,11 +236,18 @@ def _once_each(
                 yield hit
 
 
+def _new_tree() -> IntervalTree:
+    """Return an empty tree, importing superintervals only here because it turns the GIL back on."""
+    from superintervals import IntervalMap
+
+    return IntervalMap()
+
+
 @dataclass(slots=True)
 class _RefIndex:
     """Per-reference interval index state."""
 
-    tree: IntervalTree = field(default_factory=IntervalMap)
+    tree: IntervalTree = field(default_factory=_new_tree)
     is_built: bool = False
 
 
@@ -373,7 +383,7 @@ class TreeDetector(Iterable[FeatureType], Generic[FeatureType]):
         self._holds_spans = True
         self._add_spans(features, [None] * len(features))
 
-    def _tree_for(self, refname: Refname) -> IntervalTree | None:
+    def _tree_for(self, refname: Refname) -> "IntervalTree | None":
         """Return the built interval tree for a reference, or None if it has no features."""
         index = self._refname_to_index.get(refname)
         return None if index is None else self._built(index)
