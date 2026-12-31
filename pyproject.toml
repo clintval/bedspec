@@ -9,7 +9,7 @@ keywords = ["bioinformatics", "BED", "NGS", "HTS", "interval"]
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
-    "pybgzf >=0.2.0,<0.3",
+    "pybgzf >=0.2.0",
     "superintervals >=1.0.3,<2",
     "typeline >=3.3.1,<4",
     "typing-extensions >=4.12",
